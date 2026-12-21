@@ -641,6 +641,47 @@ class TestFetchPayloadBlockedPages:
         assert fetch_payload(c, self.PAGE) == [None, None, [[]], None]
         assert c.calls == 2
 
+    # Decodes cleanly but has no flight slots (measured live 2026-12-21).
+    REFUSAL_STUB = (
+        "<script>AF_initDataCallback({key: 'ds:1', hash: '1', data:"
+        '[[null,null,0,"id"],[[8,null,null,null,null,null,null,null,'
+        "[null,null,null,null,null,null,null,[8,9,10,11,12]]]]], sideChannel: {}});</script>"
+    )
+
+    def test_refusal_stub_is_retried_and_named(self, caplog):
+        from fli.search._tfs import fetch_payload
+
+        c = self._Client([(self.REFUSAL_STUB, self.PAGE)])
+        with caplog.at_level("WARNING", logger="fli.search._tfs"):
+            assert fetch_payload(c, self.PAGE) is None
+        assert c.calls == 3
+        assert c.resets == []
+        assert "throttled" in caplog.text
+
+    def test_refusal_stub_then_good_page_recovers(self):
+        from fli.search._tfs import fetch_payload
+
+        c = self._Client([(self.REFUSAL_STUB, self.PAGE), (self.GOOD, self.PAGE)])
+        assert fetch_payload(c, self.PAGE) == [None, None, [[]], None]
+        assert c.calls == 2
+
+    @pytest.mark.parametrize(
+        "payload",
+        [
+            None,
+            [],
+            [None, None],
+            [None, []],
+            [None, [[]]],
+            [None, [[None]]],
+            [None, [[8]], None, None],
+        ],
+    )
+    def test_other_odd_shapes_are_not_refusal_stubs(self, payload):
+        from fli.search._tfs import _is_refusal_stub
+
+        assert not _is_refusal_stub(payload)
+
     def test_verification_page_resets_cookies_before_retrying(self):
         from fli.search._tfs import fetch_payload
 

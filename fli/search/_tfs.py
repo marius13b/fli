@@ -62,8 +62,12 @@ PAGE_URL = "https://www.google.com/travel/flights"
 #
 # A redirect to ``/travel/flights/unsupported`` (#270) is deterministic and is
 # not retried. HTTP errors are handled (and retried) by the client, and
-# re-fetching them here would just multiply a hard failure. Worst case is 3
-# fetches per page, so a healthy N-date sweep stays N requests.
+# re-fetching them here would just multiply a hard failure.
+#
+# A third shape decodes cleanly (2026-12-21): under sustained load Google
+# serves a two-element stub with no flight slots — see ``_is_refusal_stub``.
+#
+# Worst case is 3 fetches per page, so a healthy N-date sweep stays N requests.
 PAGE_FETCH_ATTEMPTS = 3
 PAGE_RETRY_BACKOFF = (0.5, 1.5)
 
@@ -215,6 +219,7 @@ def extract_payload(html: str) -> Any | None:
 _VERIFICATION = "verification"
 _UNSUPPORTED_REDIRECT = "unsupported"
 _ERROR_RESPONSE = "error_response"
+_REFUSAL_STUB = "refusal_stub"
 
 _NO_PAYLOAD_MESSAGES = {
     _VERIFICATION: (
@@ -229,7 +234,32 @@ _NO_PAYLOAD_MESSAGES = {
         "which usually means this IP is being throttled; wait a few minutes or switch "
         "networks"
     ),
+    _REFUSAL_STUB: (
+        "Google answered with a stub that has no flight slots on every attempt, which "
+        "usually means this IP is being throttled; wait a while before searching again"
+    ),
 }
+
+
+def _is_refusal_stub(payload: Any) -> bool:
+    """Whether a decoded ``ds:1`` payload is the stub Google serves when throttling.
+
+    Observed as ``[[null, null, 0, "<id>"], [[8, null, ...]]]`` for every route,
+    busy ones included, where a results page has 30+ elements with the flight
+    rows at ``[2]`` / ``[3]``. It decodes cleanly, so without this check a date
+    sweep reads it as "no flights". Matched narrowly on purpose: any other odd
+    shape keeps its existing handling.
+    """
+    if not isinstance(payload, list) or len(payload) != 2:
+        return False
+    status = payload[1]
+    return (
+        isinstance(status, list)
+        and len(status) == 1
+        and isinstance(status[0], list)
+        and bool(status[0])
+        and type(status[0][0]) is int
+    )
 
 
 def _blocked_page_reason(response: Any) -> str | None:
@@ -257,8 +287,9 @@ def fetch_payload(client: Any, url: str) -> Any | None:
 
     The single entry point both the flight search and the date sweep use, so
     the transient-page retry described at :data:`PAGE_FETCH_ATTEMPTS` applies
-    identically to each. Only a 200 with no usable ``ds:1`` payload is retried;
-    HTTP and network errors propagate on the first attempt exactly as before. A
+    identically to each. Only a 200 with no usable ``ds:1`` payload (missing, or
+    the throttling stub) is retried; HTTP and network errors propagate on the
+    first attempt exactly as before. A
     "Verifying..." page resets the client's cookies before the next attempt,
     and an ``/unsupported`` redirect is not retried. When every attempt hit the
     same known shape, or Google redirected to ``/unsupported``, one warning
@@ -285,11 +316,12 @@ def fetch_payload(client: Any, url: str) -> Any | None:
         response = client.get(url, impersonate="chrome", allow_redirects=True)
         response.raise_for_status()
         payload = extract_payload(response.text)
-        if payload is not None:
+        refused = _is_refusal_stub(payload)
+        if payload is not None and not refused:
             if attempt:
                 logger.info("Search page carried ds:1 on attempt %d", attempt + 1)
             return payload
-        reason = _blocked_page_reason(response)
+        reason = _REFUSAL_STUB if refused else _blocked_page_reason(response)
         reasons.append(reason)
         if reason == _UNSUPPORTED_REDIRECT:
             break

@@ -171,6 +171,15 @@ class TestTotalFailureIsLoud:
         results = _search_with(StubClient(_page([]))).search(_filters(days=3))
         assert results is None
 
+    def test_throttled_sweep_raises_instead_of_reporting_no_flights(self, monkeypatch):
+        """Google's throttling stub decodes cleanly but says nothing about the route."""
+        from fli.search import _tfs as tfs_module
+
+        monkeypatch.setattr(tfs_module, "_sleep", lambda _s: None)
+        stub = as_search_page([[None, None, 0, "id"], [[8, None, None]]])
+        with pytest.raises(SearchClientError, match="Priced 0 of 4 dates"):
+            _search_with(StubClient(stub)).search(_filters(days=4))
+
 
 # ---------------------------------------------------------------------------
 # 2. Row extraction must be total
