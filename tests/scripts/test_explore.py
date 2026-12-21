@@ -451,3 +451,174 @@ def test_redraw_without_a_usable_json_is_a_clear_error(run, tmp_path, capsys, co
     assert code == 1
     assert message in capsys.readouterr().err
     assert not html_path.exists()
+
+
+class _December(date):
+    """A fixed today, so that the month under test never becomes the past."""
+
+    @classmethod
+    def today(cls):
+        return cls(2026, 12, 21)
+
+
+@pytest.fixture
+def december(monkeypatch):
+    monkeypatch.setattr(script, "date", _December)
+
+
+BLOCKED = SearchHTTPError("stop before times", status_code=429)
+APRIL = ["--month", "2027-04", "--nights", "3"]
+
+
+def _asked_days(client) -> list[str]:
+    return [r[13][0][6] for r in client.requests()]
+
+
+@pytest.mark.parametrize(
+    ("day", "nights", "expected"),
+    [
+        ("2027-04-01", 3, True),  # Thursday to Sunday
+        ("2027-04-03", 1, True),  # Saturday to Sunday
+        ("2027-04-04", 3, False),  # Sunday to Wednesday
+        ("2027-04-07", 3, False),  # Wednesday to Saturday, home before the night
+        ("2027-04-05", 7, True),
+    ],
+)
+def test_is_weekend(day, nights, expected):
+    assert script.is_weekend(date.fromisoformat(day), nights) is expected
+
+
+def test_month_asks_every_day_once_weekends_first(run, december):
+    code, client, *_ = run(_reply(FCO=50), args=[*APRIL, "--direct"], pages=[BLOCKED])
+    days = _asked_days(client)
+    assert code == 0
+    assert sorted(days) == [f"2027-04-{n:02}" for n in range(1, 31)]
+    weekend = [script.is_weekend(date.fromisoformat(d), 3) for d in days]
+    assert weekend == sorted(weekend, reverse=True) and sum(weekend) == 14
+    assert {tuple(r[13][0][2]) for r in client.requests()} == {(4, 23, 3, 3)}
+
+
+def test_month_keeps_the_best_weekend_and_the_best_other_day(run, december, capsys):
+    weekend = [_reply(FCO=90, OSL=None)] * 5 + [_reply(FCO=60)] + [_reply(FCO=80)] * 8
+    others = [_reply(FCO=55)] * 3 + [_reply(FCO=40, VIE=20)] + [_reply(FCO=70)] * 12
+    code, client, path, html_path = run(*weekend, *others, args=APRIL, pages=[BLOCKED])
+    assert code == 0
+    days = _asked_days(client)
+    data = json.loads(path.read_text(encoding="utf-8"))
+    assert [(d["name"], d["price"], d["date"]) for d in data["destinations"]] == [
+        ("Fco", 60, days[5]),  # the weekend comes first, though other days are cheaper
+        ("Vie", 20, days[17]),
+        ("Fco", 40, days[17]),
+        ("Osl", None, days[0]),
+    ]
+    html = html_path.read_text(encoding="utf-8")
+    assert html.index("Oferte de weekend") < html.index("Oferte în alte zile")
+    assert "în aprilie 2027</h1>" in html and "ofertă de weekend</p>" in html
+    assert "nu apar în tabel: 1." in html
+    out = capsys.readouterr().out
+    assert out.index("Oferte de weekend") < out.index("60 ") < out.index("Oferte în alte zile")
+
+
+def test_month_looks_up_times_on_each_deals_own_day(run, december):
+    _, client, path, _ = run(_reply(FCO=50), args=APRIL)
+    deals = json.loads(path.read_text(encoding="utf-8"))["destinations"]
+    assert len(client.gets) == 2 * len(deals) == 4
+    assert all(d["out"] and d["back"] for d in deals)
+
+
+def test_month_tries_refused_days_again(run, december):
+    replies = [ERROR_13, ERROR_13, _reply(FCO=50)]
+    code, client, path, _ = run(*replies, args=APRIL, pages=[BLOCKED])
+    days = _asked_days(client)
+    assert code == 0
+    assert len(days) == 32 and days[30:] == days[:2]
+    assert json.loads(path.read_text(encoding="utf-8"))["skipped_days"] == []
+
+
+def test_month_stops_on_throttling_and_names_the_missing_days(run, december, capsys, pauses):
+    replies = [_reply(FCO=50)] * 14 + [ERROR_13]
+    code, client, path, html_path = run(*replies, args=APRIL)
+    assert code == 0
+    assert len(client.posts) == 14 + script.RANGE_REFUSALS
+    assert client.gets == []
+    assert pauses.count(script.RANGE_COOLDOWN) == 1
+    data = json.loads(path.read_text(encoding="utf-8"))
+    assert len(data["skipped_days"]) == 16
+    assert "eroarea 13" in data["problem"]
+    missing = "neverificate: 4, 5, 6, 7, 11,"
+    assert missing in html_path.read_text(encoding="utf-8")
+    assert missing in capsys.readouterr().out
+
+
+def test_month_fully_refused_is_an_error(run, december):
+    code, client, json_path, _ = run(ERROR_13, args=APRIL)
+    assert code == 1
+    assert len(client.posts) == script.RANGE_REFUSALS
+    assert not json_path.exists()
+
+
+def test_current_month_skips_the_days_already_gone(run, december):
+    args = ["--month", "2026-12"]
+    _, client, *_ = run(_reply(FCO=50), args=args, pages=[BLOCKED])
+    assert sorted(_asked_days(client)) == [f"2026-12-{n}" for n in range(22, 32)]
+
+
+def test_month_redraws_the_same_page(run, december):
+    _, _, _, html_path = run(_reply(FCO=50), args=APRIL)
+    first = html_path.read_text(encoding="utf-8")
+    code, client, *_ = run("", args=["--redraw"])
+    assert code == 0 and client.posts == []
+    assert html_path.read_text(encoding="utf-8") == first
+
+
+def test_currency_reaches_both_searches(run):
+    _, client, *_ = run(_reply(FCO=50), args=["--nights", "3", "--currency", "RON"])
+    assert all("curr=RON" in url for url in [client.posts[0]["url"], *client.gets])
+
+
+@pytest.mark.parametrize(
+    ("args", "message"),
+    [
+        (["--month", "aprilie"], "AAAA-LL"),
+        (["--month", "2020-04"], "a trecut"),
+        (["--month", "2027-04", "--nights", "2,3"], "o singură durată"),
+        (["--month", "2027-04", "--retry"], "--retry"),
+        (["--month", "2027-04", "--date", "2027-04-02"], "not allowed"),
+    ],
+)
+def test_bad_month_arguments_make_no_request(run, december, capsys, args, message):
+    with pytest.raises(SystemExit) as exc:
+        run("", args=args)
+    assert exc.value.code == 2
+    assert message in capsys.readouterr().err
+
+
+def test_next_days_are_searched_weekends_first(run, december, capsys):
+    replies = [_reply(FCO=50)] * 38 + [ERROR_13]
+    args = ["--days", "90"]
+    code, client, path, html_path = run(*replies, args=args)
+    assert code == 0
+    days = _asked_days(client)
+    everything = [str(date(2026, 12, 21) + timedelta(days=n)) for n in range(1, 91)]
+    assert len(days) == 38 + script.RANGE_REFUSALS
+    assert all(script.is_weekend(date.fromisoformat(d), 3) for d in days[:38])
+    data = json.loads(path.read_text(encoding="utf-8"))
+    assert data["skipped_days"] == sorted(set(everything) - set(days[:38]))
+    html = html_path.read_text(encoding="utf-8")
+    assert "în următoarele 90 de zile</h1>" in html
+    assert re.search(r"neverificate: 22, 23, [\d, ]+ decembrie; [\d, ]+ ianuarie; ", html)
+    assert "Oferte de weekend" in capsys.readouterr().out
+
+
+def test_next_days_ask_each_day_once(run, december):
+    _, client, *_ = run(_reply(FCO=50), args=["--days", "90"], pages=[BLOCKED])
+    days = _asked_days(client)
+    assert len(days) == len(set(days)) == 90
+    assert (min(days), max(days)) == ("2026-12-22", "2027-03-21")
+
+
+@pytest.mark.parametrize("value", ["0", "91", "-3", "multe"])
+def test_bad_day_count_makes_no_request(run, capsys, value):
+    with pytest.raises(SystemExit):
+        run("", args=[f"--days={value}"])
+    assert "între 1 și 90" in capsys.readouterr().err

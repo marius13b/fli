@@ -12,12 +12,18 @@ Usage::
     uv run python scripts/explore.py
     uv run python scripts/explore.py --region ANYWHERE --date 2027-03-10
     uv run python scripts/explore.py --nights 2,3    # only these trip lengths
+    uv run python scripts/explore.py --month 2027-04 --nights 3  # best departure day
+    uv run python scripts/explore.py --days 90       # the same for the next 90 days
     uv run python scripts/explore.py --redraw        # rebuild the page, no search
+
+With ``--month`` or ``--days`` every departure day is searched for one trip
+length, weekends first, and refused days get one more try at the end.
 """
 
 from __future__ import annotations
 
 import argparse
+import calendar
 import json
 import random
 import sys
@@ -63,10 +69,28 @@ DAYS_AHEAD = 45
 NIGHTS = (2, 3, 4, 5, 7)
 WITH_TIMES = 5
 MAX_REFUSALS = 3  # error 13 in a row before giving up
+RANGE_NIGHTS = (3,)
+MAX_DAYS = 90
+RANGE_REFUSALS = 6  # with 30 to 90 searches, three in a row is ordinary bad luck
+RANGE_COOLDOWN = 30  # seconds, after every third refusal in a row
 EXPLORE_PAUSE = (2, 4)  # seconds
 FLIGHTS_PAUSE = (5, 10)
 DAYS = ["luni", "marți", "miercuri", "joi", "vineri", "sâmbătă", "duminică"]
 MONTHS = ["ian", "feb", "mar", "apr", "mai", "iun", "iul", "aug", "sep", "oct", "nov", "dec"]
+MONTH_NAMES = [
+    "ianuarie",
+    "februarie",
+    "martie",
+    "aprilie",
+    "mai",
+    "iunie",
+    "iulie",
+    "august",
+    "septembrie",
+    "octombrie",
+    "noiembrie",
+    "decembrie",
+]
 CITIES = {"CLJ": "Cluj", "OTP": "București", "TSR": "Timișoara", "IAS": "Iași", "SBZ": "Sibiu"}
 REGIONS = {
     "ANYWHERE": "oriunde în lume",
@@ -120,6 +144,7 @@ def _explore(
         d.mid: d.model_dump(include=SAVED_FIELDS)
         | {
             "nights": nights,
+            "date": day.isoformat(),
             "return_date": (day + timedelta(days=nights)).isoformat(),
             "out": None,
             "back": None,
@@ -177,12 +202,12 @@ def usual_range(payload: Any, price: float) -> dict[str, float] | None:
     return {"low": low, "high": high}
 
 
-def _add_times(origin: Airport, day: date, deal: dict[str, Any], *, direct: bool) -> None:
+def _add_times(origin: Airport, deal: dict[str, Any], *, direct: bool) -> None:
     """Look up the cheapest matching round trip and store its times in ``deal``."""
     segments, trip_type = build_flight_segments(
         origin=origin,
         destination=resolve_airport(deal["destination_airport"]),
-        departure_date=day.isoformat(),
+        departure_date=deal["date"],
         return_date=deal["return_date"],
     )
     filters = FlightSearchFilters(
@@ -201,6 +226,27 @@ def _add_times(origin: Airport, day: date, deal: dict[str, Any], *, direct: bool
     if out.price:  # Google puts the round-trip total on the outbound flight
         deal["price"], deal["currency"] = out.price, out.currency or CURRENCY
         deal["usual"] = usual_range(payloads[0], out.price)
+
+
+def _intermittent(exc: SearchClientError) -> bool:
+    """Tell Explore's random error 13 from failures that will not pass."""
+    return isinstance(exc, SearchRejectedError) and exc.code == 13
+
+
+def _look_up_times(
+    origin: Airport, deals: list[dict[str, Any]], *, direct: bool
+) -> SearchClientError | None:
+    """Add times to the first few priced deals; return what ended it early, if anything."""
+    wanted = [d for d in deals if d["price"] is not None and d["destination_airport"]]
+    for deal in wanted[:WITH_TIMES]:
+        time.sleep(random.uniform(*FLIGHTS_PAUSE))
+        try:
+            _add_times(origin, deal, direct=direct)
+        except SearchClientError as exc:
+            return exc
+        except ValueError:
+            continue  # an airport code fli does not know: the deal stays without times
+    return None
 
 
 def search(
@@ -233,8 +279,11 @@ def search(
             # refusal only costs its own trip length. Anything else ends the run.
             skipped.append(length)
             refusals += 1
-            intermittent = isinstance(exc, SearchRejectedError) and exc.code == 13
-            if not intermittent or refusals == MAX_REFUSALS or not (best or nights[index + 1 :]):
+            if (
+                not _intermittent(exc)
+                or refusals == MAX_REFUSALS
+                or not (best or nights[index + 1 :])
+            ):
                 problem = exc
                 skipped.extend(nights[index + 1 :])
                 break
@@ -247,18 +296,7 @@ def search(
         raise problem
 
     found = sorted(best.values(), key=_deal_order)
-    for deal in [d for d in found if d["price"] is not None and d["destination_airport"]][
-        :WITH_TIMES
-    ]:
-        if problem:
-            break
-        time.sleep(random.uniform(*FLIGHTS_PAUSE))
-        try:
-            _add_times(origin, day, deal, direct=direct)
-        except SearchClientError as exc:
-            problem = exc
-        except ValueError:
-            continue  # an airport code fli does not know: the deal stays without times
+    problem = problem or _look_up_times(origin, found, direct=direct)
     return {
         "searched_at": searched_at.isoformat(timespec="seconds"),
         "origin": origin.name.removeprefix("_"),
@@ -268,6 +306,107 @@ def search(
         "skipped_nights": skipped,
         "problem": explain(problem) if problem else None,
         "destinations": sorted(found, key=_deal_order),
+    }
+
+
+def is_weekend(day: date, nights: int) -> bool:
+    """Tell whether a trip includes a Saturday night away."""
+    return any((day + timedelta(days=n)).weekday() == 5 for n in range(nights))
+
+
+def _on_weekend(deal: dict[str, Any]) -> bool:
+    return is_weekend(date.fromisoformat(deal["date"]), deal["nights"])
+
+
+def _range_order(deal: dict[str, Any]) -> tuple:
+    """Sort like ``_deal_order``, with weekend trips ahead of the others."""
+    return deal["price"] is None, not _on_weekend(deal), *_deal_order(deal)
+
+
+def month_days(first: date) -> list[date]:
+    """List the days of a month that are still ahead."""
+    last = calendar.monthrange(first.year, first.month)[1]
+    days = [first.replace(day=n) for n in range(1, last + 1)]
+    return [day for day in days if day > date.today()]
+
+
+def next_days(count: int) -> list[date]:
+    """List the next ``count`` days, starting tomorrow."""
+    return [date.today() + timedelta(days=n) for n in range(1, count + 1)]
+
+
+def search_days(
+    origin: Airport,
+    region: ExploreRegion,
+    days: list[date],
+    nights: int,
+    *,
+    period: dict[str, Any],
+    direct: bool = False,
+) -> dict[str, Any]:
+    """Find each destination's best weekend trip and best other trip.
+
+    ``period`` is stored with the result and names the searched days for the
+    page: ``{"month": "2027-04"}`` or ``{"days": 90}``.
+
+    Raises:
+        SearchClientError: No departure day could be searched at all.
+
+    """
+    searched_at = datetime.now()
+    best: dict[tuple[str, bool], dict[str, Any]] = {}
+    pending = sorted(days, key=lambda day: (not is_weekend(day, nights), day))
+    problem: SearchClientError | None = None
+    last_error: SearchClientError | None = None
+    asked = refusals = 0
+    for _ in range(2):  # refused days get a second chance
+        refused: list[date] = []
+        for index, day in enumerate(pending):
+            if asked:
+                time.sleep(random.uniform(*EXPLORE_PAUSE))
+            asked += 1
+            try:
+                deals = _explore(origin, region, day, nights, direct=direct, retry=False)
+            except SearchClientError as exc:
+                last_error = exc
+                refused.append(day)
+                refusals += 1
+                if not _intermittent(exc) or refusals == RANGE_REFUSALS:
+                    problem = exc
+                    refused.extend(pending[index + 1 :])
+                    break
+                if refusals % 3 == 0:
+                    time.sleep(RANGE_COOLDOWN)
+                continue
+            refusals = 0
+            for mid, deal in deals.items():
+                key = mid, is_weekend(day, nights)
+                if key not in best or _deal_order(deal) < _deal_order(best[key]):
+                    best[key] = deal
+        pending = refused
+        if problem or not pending:
+            break
+    if not best and last_error:
+        raise last_error
+
+    # A destination without any price is listed once, one with a price only where it has it.
+    priced = {mid for (mid, _), deal in best.items() if deal["price"] is not None}
+    unpriced = {mid: deal for (mid, _), deal in best.items() if mid not in priced}
+    found = [deal for deal in best.values() if deal["price"] is not None] + list(unpriced.values())
+    found.sort(key=_range_order)
+    problem = problem or _look_up_times(origin, found, direct=direct)
+    return {
+        "searched_at": searched_at.isoformat(timespec="seconds"),
+        "origin": origin.name.removeprefix("_"),
+        "region": region.name,
+        "date": days[0].isoformat(),
+        **period,
+        "nights": nights,
+        "direct": direct,
+        "skipped_nights": [],
+        "skipped_days": [day.isoformat() for day in sorted(pending)],
+        "problem": explain(problem) if problem else None,
+        "destinations": sorted(found, key=_range_order),
     }
 
 
@@ -310,7 +449,12 @@ def weekday_text(value: date) -> str:
 
 
 def period_text(day: date, deal: dict[str, Any]) -> str:
-    """Format the travel dates as ``joi 4 feb – duminică 7 feb``."""
+    """Format the travel dates as ``joi 4 feb – duminică 7 feb``.
+
+    ``day`` is used for deals saved before each one had its own departure date.
+    """
+    if deal.get("date"):
+        day = date.fromisoformat(deal["date"])
     return f"{weekday_text(day)} – {weekday_text(date.fromisoformat(deal['return_date']))}"
 
 
@@ -450,20 +594,66 @@ def _row(deal: dict[str, Any], day: date) -> str:
     )
 
 
+def _many_days(data: dict[str, Any]) -> bool:
+    """Tell a search over many departure days from one for a single day."""
+    return bool(data.get("month") or data.get("days"))
+
+
+def _table(title: str, deals: list[dict[str, Any]], day: date) -> str:
+    return (
+        f'<h2>{title}</h2><div class="card tabel"><table><thead><tr>'
+        '<th scope="col">Destinație</th><th scope="col">Țară</th>'
+        '<th scope="col" class="nr">Preț</th><th scope="col">Când</th>'
+        '<th scope="col">Companie</th><th scope="col">Escale</th>'
+        '<th scope="col" class="nr">Durată zbor</th></tr></thead>'
+        f"<tbody>{''.join(_row(d, day) for d in deals)}</tbody></table></div>"
+    )
+
+
+def _groups(data: dict[str, Any]) -> list[tuple[str, list[dict[str, Any]]]]:
+    """Split the priced deals into titled tables: one, or weekend and other days."""
+    order = _range_order if _many_days(data) else _deal_order
+    priced = [d for d in sorted(data["destinations"], key=order) if d["price"] is not None]
+    if not _many_days(data):
+        return [("Toate destinațiile, după preț", priced)] if priced else []
+    split = [
+        ("Oferte de weekend, după preț", [d for d in priced if _on_weekend(d)]),
+        ("Oferte în alte zile, după preț", [d for d in priced if not _on_weekend(d)]),
+    ]
+    return [(title, deals) for title, deals in split if deals]
+
+
+def skipped_days_text(data: dict[str, Any]) -> str:
+    """List the departure days that were not searched, as ``3, 7 aprilie; 2 mai``."""
+    days = [date.fromisoformat(value) for value in data.get("skipped_days", [])]
+    months: dict[tuple[int, int], list[str]] = {}
+    for day in days:
+        months.setdefault((day.year, day.month), []).append(str(day.day))
+    return "; ".join(f"{', '.join(n)} {MONTH_NAMES[month - 1]}" for (_, month), n in months.items())
+
+
 def page(data: dict[str, Any]) -> str:
     """Render a stored search as one self-contained HTML document."""
     day = date.fromisoformat(data["date"])
     searched_at = datetime.fromisoformat(data["searched_at"])
     origin = CITIES.get(data["origin"], data["origin"])
-    priced = [d for d in sorted(data["destinations"], key=_deal_order) if d["price"] is not None]
+    groups = _groups(data)
+    priced = [deal for _, deals in groups for deal in deals]
+    title = f"Unde zbori ieftin din {origin}"
+    if data.get("month"):
+        title += f" în {MONTH_NAMES[day.month - 1]} {day.year}"
+    elif data.get("days"):
+        title += f" în următoarele {data['days']} de zile"
     unpriced = len(data["destinations"]) - len(priced)
     timed = [d for d in priced if d["out"] and d["back"]]
 
     body = ""
     if priced:
         best = priced[0]
+        weekend = _many_days(data) and _on_weekend(best)
         hero = (
-            f'<p>Cea mai bună ofertă</p><p class="pret">'
+            f"<p>Cea mai bună ofertă{' de weekend' if weekend else ''}</p>"
+            '<p class="pret">'
             f"{escape(money(best['price'], best['currency']))}</p>"
             f"<p>{escape(_place(best))}, {period_text(day, best)}, {length_text(best)}</p>"
         )
@@ -472,14 +662,7 @@ def page(data: dict[str, Any]) -> str:
         if timed:
             body = "<h2>Cele mai bune oferte, cu ore</h2>"
             body += "".join(_card(d, day, origin) for d in timed)
-        body += (
-            '<h2>Toate destinațiile, după preț</h2><div class="card tabel"><table><thead><tr>'
-            '<th scope="col">Destinație</th><th scope="col">Țară</th>'
-            '<th scope="col" class="nr">Preț</th><th scope="col">Când</th>'
-            '<th scope="col">Companie</th><th scope="col">Escale</th>'
-            '<th scope="col" class="nr">Durată zbor</th></tr></thead>'
-            f"<tbody>{''.join(_row(d, day) for d in priced)}</tbody></table></div>"
-        )
+        body += "".join(_table(heading, deals, day) for heading, deals in groups)
     else:
         hero = "<p>Google nu a trimis niciun preț pentru această căutare.</p>"
 
@@ -491,11 +674,19 @@ def page(data: dict[str, Any]) -> str:
         notes.append(
             f"Nu am putut verifica duratele de: {lengths} nopți. Pot exista și alte oferte."
         )
+    if skipped_days_text(data):
+        notes.append(
+            f"Zile de plecare neverificate: {skipped_days_text(data)}. "
+            "Pot exista și oferte mai bune."
+        )
     notes += [
         f"Zona căutată: {REGIONS.get(data['region'], data['region'])}, "
         + ("doar zboruri directe." if data["direct"] else "cu sau fără escale."),
         "Prețul este dus-întors, pentru un adult, și se poate schimba până la rezervare.",
-        "Pentru fiecare destinație apare durata cea mai ieftină dintre cele verificate.",
+        "Pentru fiecare destinație apar cea mai ieftină plecare de weekend și cea mai ieftină "
+        "din restul zilelor. De weekend înseamnă că ești plecat în noaptea de sâmbătă."
+        if _many_days(data)
+        else "Pentru fiecare destinație apare durata cea mai ieftină dintre cele verificate.",
         "Orele sunt cele locale din fiecare oraș.",
     ]
     if any(verdict(d) for d in priced):
@@ -511,8 +702,8 @@ def page(data: dict[str, Any]) -> str:
     return (
         '<!DOCTYPE html><html lang="ro"><head><meta charset="utf-8"><meta name="viewport" '
         'content="width=device-width,initial-scale=1">'
-        f"<title>Unde zbori ieftin din {escape(origin)}</title><style>{CSS}</style></head>"
-        f'<body><main><header class="hero"><h1>Unde zbori ieftin din {escape(origin)}</h1>'
+        f"<title>{escape(title)}</title><style>{CSS}</style></head>"
+        f'<body><main><header class="hero"><h1>{escape(title)}</h1>'
         f"{hero}</header>{body}<h2>Bine de știut</h2>"
         f"<ul>{''.join(f'<li>{escape(note)}</li>' for note in notes)}</ul>"
         f'<p class="mut">Căutat pe {day_text(searched_at)}, la {searched_at:%H:%M}.</p>'
@@ -520,21 +711,28 @@ def page(data: dict[str, Any]) -> str:
     )
 
 
+def _summary_line(deal: dict[str, Any], day: date) -> str:
+    line = f"{_place(deal)}: {money(deal['price'], deal['currency'])}, "
+    line += f"{period_text(day, deal)} ({length_text(deal)})"
+    for label, flight in (("dus", deal["out"]), ("întors", deal["back"])):
+        if flight:
+            line += f", {label} {flight['departs'][11:]} → {flight['arrives'][11:]}"
+    rating = verdict(deal)
+    return line + (f". {rating[1].capitalize()}, {usual_text(deal)}" if rating else "")
+
+
 def summary(data: dict[str, Any]) -> str:
     """List the best deals as plain text for the terminal."""
     day = date.fromisoformat(data["date"])
     lines = []
-    for deal in [d for d in data["destinations"] if d["price"] is not None][:WITH_TIMES]:
-        line = f"{_place(deal)}: {money(deal['price'], deal['currency'])}, "
-        line += f"{period_text(day, deal)} ({length_text(deal)})"
-        for label, flight in (("dus", deal["out"]), ("întors", deal["back"])):
-            if flight:
-                line += f", {label} {flight['departs'][11:]} → {flight['arrives'][11:]}"
-        rating = verdict(deal)
-        line += f". {rating[1].capitalize()}, {usual_text(deal)}" if rating else ""
-        lines.append(line)
+    for title, deals in _groups(data):
+        if _many_days(data):
+            lines.append(f"{title}:")
+        lines += [_summary_line(deal, day) for deal in deals[:WITH_TIMES]]
     if data["skipped_nights"]:
         lines.append(f"Durate neverificate (nopți): {', '.join(map(str, data['skipped_nights']))}")
+    if skipped_days_text(data):
+        lines.append(f"Zile de plecare neverificate: {skipped_days_text(data)}")
     return "\n".join(lines) or "Google nu a trimis niciun preț."
 
 
@@ -563,6 +761,22 @@ def _date(value: str) -> date:
     return parsed
 
 
+def _month(value: str) -> date:
+    try:
+        first = datetime.strptime(value.strip(), "%Y-%m").date()
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"lună invalidă: {value}, scrie AAAA-LL") from exc
+    if not month_days(first):
+        raise argparse.ArgumentTypeError(f"luna {value} a trecut")
+    return first
+
+
+def _days(value: str) -> int:
+    if not value.isdecimal() or not 1 <= int(value) <= MAX_DAYS:
+        raise argparse.ArgumentTypeError(f"numărul de zile trebuie să fie între 1 și {MAX_DAYS}")
+    return int(value)
+
+
 def _nights(value: str) -> tuple[int, ...]:
     try:
         lengths = tuple(dict.fromkeys(int(part) for part in value.split(",")))
@@ -580,7 +794,14 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--region", type=_region, default=ExploreRegion.EUROPE, help="implicit EUROPE"
     )
-    parser.add_argument(
+    when = parser.add_mutually_exclusive_group()
+    when.add_argument(
+        "--month", type=_month, help="AAAA-LL: caută cea mai bună zi de plecare din lună"
+    )
+    when.add_argument(
+        "--days", type=_days, help=f"la fel, pentru următoarele zile, cel mult {MAX_DAYS}"
+    )
+    when.add_argument(
         "--date",
         type=_date,
         default=date.today() + timedelta(days=DAYS_AHEAD),
@@ -589,8 +810,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--nights",
         type=_nights,
-        default=NIGHTS,
-        help=f"duratele încercate, implicit {','.join(map(str, NIGHTS))}",
+        help=f"duratele încercate, implicit {','.join(map(str, NIGHTS))}; "
+        f"cu --month sau --days una singură, implicit {RANGE_NIGHTS[0]}",
+    )
+    parser.add_argument(
+        "--currency", choices=("EUR", "RON"), default="EUR", help="moneda, implicit EUR"
     )
     parser.add_argument("--direct", action="store_true", help="doar zboruri directe")
     parser.add_argument(
@@ -602,14 +826,25 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--no-open", action="store_true", help="nu deschide pagina în browser")
     parser.add_argument("--json", type=Path, default=REPO_ROOT / "explore.json")
     parser.add_argument("--html", type=Path, default=REPO_ROOT / "explore.html")
-    return parser.parse_args(argv)
+    args = parser.parse_args(argv)
+    many = args.month or args.days
+    if many and args.nights and len(args.nights) > 1:
+        parser.error("cu --month sau --days alege o singură durată, de ex. --nights 3")
+    if many and args.retry:
+        parser.error(
+            "--retry nu merge cu --month sau --days, care reîncearcă oricum zilele refuzate"
+        )
+    args.nights = args.nights or (RANGE_NIGHTS if many else NIGHTS)
+    return args
 
 
 def main(argv: list[str] | None = None) -> int:
     """Search, store and draw; return the process exit code."""
+    global CURRENCY
     for stream in (sys.stdout, sys.stderr):
         stream.reconfigure(encoding="utf-8")
     args = parse_args(argv)
+    CURRENCY = args.currency
 
     if args.redraw:
         try:
@@ -622,14 +857,24 @@ def main(argv: list[str] | None = None) -> int:
             return 1
     else:
         try:
-            data = search(
-                args.origin,
-                args.region,
-                args.date,
-                nights=args.nights,
-                direct=args.direct,
-                retry=args.retry,
-            )
+            if args.month or args.days:
+                data = search_days(
+                    args.origin,
+                    args.region,
+                    month_days(args.month) if args.month else next_days(args.days),
+                    args.nights[0],
+                    period={"month": f"{args.month:%Y-%m}"} if args.month else {"days": args.days},
+                    direct=args.direct,
+                )
+            else:
+                data = search(
+                    args.origin,
+                    args.region,
+                    args.date,
+                    nights=args.nights,
+                    direct=args.direct,
+                    retry=args.retry,
+                )
         except SearchClientError as exc:
             print(f"Oprit. {explain(exc)}", file=sys.stderr)
             return 1
