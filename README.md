@@ -280,6 +280,9 @@ What that means in practice:
 # Basic flight search
 fli flights JFK LHR 2026-10-25
 
+# Leave out the origin to depart from Cluj-Napoca (CLJ)
+fli flights LTN 2026-10-25
+
 # Advanced search with filters
 fli flights JFK LHR 2026-10-25 \
     --time 6-20 \             # Departure time window (6 AM - 8 PM)

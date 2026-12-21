@@ -7,7 +7,7 @@ from datetime import datetime, timedelta
 import pytest
 from typer.testing import CliRunner
 
-from fli.cli.main import app
+from fli.cli.main import app, cli
 from fli.models import Airline, Airport, FlightLeg, FlightResult, SeatType
 from fli.models.google_flights.base import TripType
 from fli.search.exceptions import (
@@ -904,4 +904,74 @@ def test_flights_separator_only_origin_is_a_clean_error(
     assert result.exit_code != 0
     assert "No valid airport codes" in result.output
     assert "pydantic" not in result.output
+    mock_search_flights.search.assert_not_called()
+
+
+def _searched_airports(mock_search_flights):
+    """Return the (origins, destinations) of the first searched segment."""
+    segment = mock_search_flights.search.call_args.args[0].flight_segments[0]
+    return (
+        [airport for airport, _ in segment.departure_airport],
+        [airport for airport, _ in segment.arrival_airport],
+    )
+
+
+@pytest.mark.parametrize("command", [["flights"], []])
+def test_single_airport_departs_from_default_origin(
+    monkeypatch, mock_search_flights, mock_console, command
+):
+    """A lone airport is the destination, with or without the `flights` command."""
+    travel_date = (datetime.now() + timedelta(days=1)).strftime("%Y-%m-%d")
+    monkeypatch.setattr("sys.argv", ["fli", *command, "LTN", travel_date])
+    with pytest.raises(SystemExit) as exc_info:
+        cli()
+    assert not exc_info.value.code
+    assert _searched_airports(mock_search_flights) == ([Airport.CLJ], [Airport.LTN])
+    segment = mock_search_flights.search.call_args.args[0].flight_segments[0]
+    assert segment.travel_date == travel_date
+
+
+def test_default_origin_with_destination_list_return_and_json(
+    runner, mock_search_flights, mock_console
+):
+    """The default origin works with lists and options, and JSON echoes it."""
+    outbound = (datetime.now() + timedelta(days=1)).strftime("%Y-%m-%d")
+    inbound = (datetime.now() + timedelta(days=6)).strftime("%Y-%m-%d")
+    result = runner.invoke(
+        app, ["flights", "LTN,STN", outbound, "--return", inbound, "--format", "json"]
+    )
+    assert result.exit_code == 0
+    assert _searched_airports(mock_search_flights) == (
+        [Airport.CLJ],
+        [Airport.LTN, Airport.STN],
+    )
+    filters = mock_search_flights.search.call_args.args[0]
+    assert filters.trip_type == TripType.ROUND_TRIP
+    query = json.loads(result.stdout)["query"]
+    assert query["origin"] == "CLJ"
+    assert query["destination"] == "LTN,STN"
+    assert query["departure_date"] == outbound
+
+
+def test_explicit_origin_is_not_replaced(runner, mock_search_flights, mock_console):
+    """Two airports keep the origin the user typed."""
+    travel_date = (datetime.now() + timedelta(days=1)).strftime("%Y-%m-%d")
+    result = runner.invoke(app, ["flights", "JFK", "LHR", travel_date])
+    assert result.exit_code == 0
+    assert _searched_airports(mock_search_flights) == ([Airport.JFK], [Airport.LHR])
+
+
+@pytest.mark.parametrize(
+    ("args", "message"),
+    [
+        (["JFK", "LHR"], "DEPARTURE_DATE"),
+        (["CLJ", "2027-01-15"], "must be different"),
+        (["LTN", "2027/01/15"], "YYYY-MM-DD"),
+    ],
+)
+def test_default_origin_invalid_input(runner, mock_search_flights, mock_console, args, message):
+    """Missing dates, CLJ to CLJ and malformed dates fail without searching."""
+    result = runner.invoke(app, ["flights", *args])
+    assert result.exit_code != 0
+    assert message in result.output
     mock_search_flights.search.assert_not_called()

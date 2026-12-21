@@ -42,6 +42,9 @@ from fli.models import (
 from fli.search import SearchClientError, SearchFlights
 from fli.search.flights import SPARSE_PASSENGER_MIX_WARNING
 
+# Origin used when only a destination and a date are given.
+DEFAULT_ORIGIN = "CLJ"
+
 
 def _search_flights_core(
     origin: str,
@@ -390,15 +393,24 @@ def _search_flights_core(
 
 
 def flights(
+    ctx: typer.Context,
     origin: Annotated[
         str,
-        typer.Argument(help="Departure airport code, or a comma-separated list (e.g., JFK,LGA)"),
+        typer.Argument(
+            help=(
+                "Departure airport code, or a comma-separated list (e.g., JFK,LGA). "
+                f"May be left out: 'DESTINATION DEPARTURE_DATE' departs from {DEFAULT_ORIGIN}"
+            )
+        ),
     ],
     destination: Annotated[
         str,
         typer.Argument(help="Arrival airport code, or a comma-separated list (e.g., LHR,LGW)"),
     ],
-    departure_date: Annotated[str, typer.Argument(help="Travel date (YYYY-MM-DD)")],
+    departure_date: Annotated[
+        str | None,
+        typer.Argument(help="Travel date (YYYY-MM-DD), always required", show_default=False),
+    ] = None,
     return_date: Annotated[
         str | None,
         typer.Option(
@@ -624,6 +636,7 @@ def flights(
     """Search for flights on a specific date.
 
     Example:
+        fli flights LTN 2026-10-25  (departs from CLJ, the default origin)
         fli flights JFK LHR 2026-10-25 --time 6-20 --airlines BA,KL --stops NON_STOP
         fli flights JFK LHR 2026-10-25 --format json
         fli flights JFK,LGA LHR,LGW 2026-10-25
@@ -639,6 +652,14 @@ def flights(
         fli flights JFK LHR 2026-10-25 --return 2026-11-01 --top-n 8
 
     """
+    if departure_date is None:
+        # Typer fills positionals left to right, so "LTN 2027-01-15" arrives as
+        # origin and destination. Airport codes never start with a digit, so a
+        # leading one means the date was given and the origin left out.
+        if not destination[:1].isdigit():
+            ctx.fail("Missing argument 'DEPARTURE_DATE'.")
+        origin, destination, departure_date = DEFAULT_ORIGIN, origin, destination
+
     _search_flights_core(
         origin=origin,
         destination=destination,
