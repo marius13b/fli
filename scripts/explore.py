@@ -1,37 +1,53 @@
 #!/usr/bin/env python3
-"""Find the cheapest destinations from an airport and draw them as a page.
+"""Find the cheapest round trips from an airport and draw them as a page.
 
-Runs one Google Flights Explore search, stores it in ``explore.json`` and
-renders ``explore.html``, a table sorted by price. A refused search ends the
-run and leaves the previous files alone.
+Asks Google Flights Explore once per trip length, keeps the cheapest length for
+each destination, then looks up the flight times of the best few. Results go to
+``explore.json`` and ``explore.html``. Nothing is retried: the run stops asking
+at the first sign of throttling and keeps what it already found.
 
 Usage::
 
     uv run python scripts/explore.py
     uv run python scripts/explore.py --region ANYWHERE --date 2027-03-10
-    uv run python scripts/explore.py --redraw    # rebuild the page, no search
+    uv run python scripts/explore.py --nights 2,3    # only these trip lengths
+    uv run python scripts/explore.py --redraw        # rebuild the page, no search
 """
 
 from __future__ import annotations
 
 import argparse
 import json
+import random
 import sys
+import time
 import webbrowser
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from datetime import date, datetime, timedelta
 from html import escape
 from pathlib import Path
 from typing import Any
 
+from fli.core.builders import build_flight_segments
 from fli.core.parsers import resolve_airport
-from fli.models import Airport, ExploreRegion, ExploreSearchFilters, MaxStops
+from fli.models import (
+    Airport,
+    ExploreRegion,
+    ExploreSearchFilters,
+    FlightResult,
+    FlightSearchFilters,
+    MaxStops,
+    PassengerInfo,
+    SortBy,
+    TripType,
+)
 from fli.search import (
     SearchCertificateError,
     SearchClientError,
     SearchConnectionError,
     SearchExplore,
+    SearchFlights,
     SearchHTTPError,
     SearchParseError,
     SearchRejectedError,
@@ -42,6 +58,12 @@ from fli.search import explore as explore_module
 REPO_ROOT = Path(__file__).resolve().parents[1]
 CURRENCY = "EUR"
 DAYS_AHEAD = 45
+NIGHTS = (2, 3, 4, 5, 7)
+WITH_TIMES = 5
+MAX_REFUSALS = 3  # error 13 in a row before giving up
+EXPLORE_PAUSE = (2, 4)  # seconds
+FLIGHTS_PAUSE = (5, 10)
+DAYS = ["luni", "marți", "miercuri", "joi", "vineri", "sâmbătă", "duminică"]
 MONTHS = ["ian", "feb", "mar", "apr", "mai", "iun", "iul", "aug", "sep", "oct", "nov", "dec"]
 CITIES = {"CLJ": "Cluj", "OTP": "București", "TSR": "Timișoara", "IAS": "Iași", "SBZ": "Sibiu"}
 REGIONS = {
@@ -78,30 +100,136 @@ def _single_attempt() -> Iterator[None]:
         explore_module.EXPLORE_ATTEMPTS = attempts
 
 
-def search(
-    origin: Airport, region: ExploreRegion, day: date, *, direct: bool, retry: bool
-) -> dict[str, Any]:
-    """Run one Explore search and return it in the shape stored in the JSON file."""
+def _explore(
+    origin: Airport, region: ExploreRegion, day: date, nights: int, *, direct: bool, retry: bool
+) -> dict[str, dict[str, Any]]:
+    """Run one Explore search for a fixed trip length, keyed by destination id."""
     filters = ExploreSearchFilters(
+        trip_type=TripType.ROUND_TRIP,
         origin=origin,
         destination=region,
         departure_date=day.isoformat(),
         stops=MaxStops.NON_STOP if direct else MaxStops.ANY,
+        trip_length_window=[4, 23, nights, nights],
     )
-    searched_at = datetime.now()
-    if retry:
+    with nullcontext() if retry else _single_attempt():
         result = SearchExplore().search(filters, currency=CURRENCY)
-    else:
-        with _single_attempt():
-            result = SearchExplore().search(filters, currency=CURRENCY)
-    found = sorted(result.destinations, key=lambda d: (d.price is None, d.price or 0, d.name))
+    return {
+        d.mid: d.model_dump(include=SAVED_FIELDS)
+        | {
+            "nights": nights,
+            "return_date": (day + timedelta(days=nights)).isoformat(),
+            "out": None,
+            "back": None,
+        }
+        for d in result.destinations
+    }
+
+
+def _deal_order(deal: dict[str, Any]) -> tuple:
+    """Sort by price, longer stays first on a tie, unpriced destinations last."""
+    return deal["price"] is None, deal["price"] or 0, -deal["nights"], deal["name"]
+
+
+def _direction(flight: FlightResult) -> dict[str, Any]:
+    """Keep what the page shows about one direction of a trip."""
+    return {
+        "departs": flight.legs[0].departure_datetime.isoformat(timespec="minutes"),
+        "arrives": flight.legs[-1].arrival_datetime.isoformat(timespec="minutes"),
+        "via": [leg.arrival_airport.name.removeprefix("_") for leg in flight.legs[:-1]],
+        "airlines": list(dict.fromkeys(leg.airline.value for leg in flight.legs)),
+    }
+
+
+def _add_times(origin: Airport, day: date, deal: dict[str, Any], *, direct: bool) -> None:
+    """Look up the cheapest matching round trip and store its times in ``deal``."""
+    segments, trip_type = build_flight_segments(
+        origin=origin,
+        destination=resolve_airport(deal["destination_airport"]),
+        departure_date=day.isoformat(),
+        return_date=deal["return_date"],
+    )
+    filters = FlightSearchFilters(
+        trip_type=trip_type,
+        passenger_info=PassengerInfo(adults=1),
+        flight_segments=segments,
+        stops=MaxStops.NON_STOP if direct else MaxStops.ANY,
+        sort_by=SortBy.CHEAPEST,
+    )
+    found = SearchFlights().search(filters, top_n=1, currency=CURRENCY)
+    if not found:
+        return
+    out, back = found[0]
+    deal["out"], deal["back"] = _direction(out), _direction(back)
+    if out.price:  # Google puts the round-trip total on the outbound flight
+        deal["price"], deal["currency"] = out.price, out.currency or CURRENCY
+
+
+def search(
+    origin: Airport,
+    region: ExploreRegion,
+    day: date,
+    *,
+    nights: tuple[int, ...] = NIGHTS,
+    direct: bool = False,
+    retry: bool = False,
+) -> dict[str, Any]:
+    """Find the best deal per destination, in the shape stored in the JSON file.
+
+    Raises:
+        SearchClientError: No trip length could be searched at all.
+
+    """
+    searched_at = datetime.now()
+    best: dict[str, dict[str, Any]] = {}
+    skipped: list[int] = []
+    problem: SearchClientError | None = None
+    refusals = 0
+    for index, length in enumerate(nights):
+        if index:
+            time.sleep(random.uniform(*EXPLORE_PAUSE))
+        try:
+            deals = _explore(origin, region, day, length, direct=direct, retry=retry)
+        except SearchClientError as exc:
+            # Explore refuses single requests at random with error 13, so one
+            # refusal only costs its own trip length. Anything else ends the run.
+            skipped.append(length)
+            refusals += 1
+            intermittent = isinstance(exc, SearchRejectedError) and exc.code == 13
+            if not intermittent or refusals == MAX_REFUSALS or not (best or nights[index + 1 :]):
+                problem = exc
+                skipped.extend(nights[index + 1 :])
+                break
+            continue
+        refusals = 0
+        for mid, deal in deals.items():
+            if mid not in best or _deal_order(deal) < _deal_order(best[mid]):
+                best[mid] = deal
+    if not best and problem:
+        raise problem
+
+    found = sorted(best.values(), key=_deal_order)
+    for deal in [d for d in found if d["price"] is not None and d["destination_airport"]][
+        :WITH_TIMES
+    ]:
+        if problem:
+            break
+        time.sleep(random.uniform(*FLIGHTS_PAUSE))
+        try:
+            _add_times(origin, day, deal, direct=direct)
+        except SearchClientError as exc:
+            problem = exc
+        except ValueError:
+            continue  # an airport code fli does not know: the deal stays without times
     return {
         "searched_at": searched_at.isoformat(timespec="seconds"),
         "origin": origin.name.removeprefix("_"),
         "region": region.name,
         "date": day.isoformat(),
         "direct": direct,
-        "destinations": [d.model_dump(include=SAVED_FIELDS) for d in found],
+        "skipped_nights": skipped,
+        "problem": explain(problem) if problem else None,
+        "destinations": sorted(found, key=_deal_order),
     }
 
 
@@ -138,6 +266,22 @@ def day_text(value: date) -> str:
     return f"{value.day} {MONTHS[value.month - 1]} {value.year}"
 
 
+def weekday_text(value: date) -> str:
+    """Format a date as ``joi 4 feb``."""
+    return f"{DAYS[value.weekday()]} {value.day} {MONTHS[value.month - 1]}"
+
+
+def period_text(day: date, deal: dict[str, Any]) -> str:
+    """Format the travel dates as ``joi 4 feb – duminică 7 feb``."""
+    return f"{weekday_text(day)} – {weekday_text(date.fromisoformat(deal['return_date']))}"
+
+
+def length_text(deal: dict[str, Any]) -> str:
+    """Format the trip length as ``4 zile, 3 nopți``."""
+    nights = deal["nights"]
+    return f"{nights + 1} zile, {nights} {'noapte' if nights == 1 else 'nopți'}"
+
+
 def stops_text(stops: int | None) -> str:
     """Describe the number of stops in Romanian."""
     if stops is None:
@@ -155,20 +299,32 @@ def duration_text(minutes: int | None) -> str:
 
 # Same palette, hero and card as the page made by the /weekend command.
 CSS = """
-:root{--bg:#eef3f6;--card:#fff;--ink:#12303f;--mut:#5a7280;--line:#d5e0e6;--ok:#17663f;
---okbg:#dff3e7;--hero:#0d3b52}
+:root{--bg:#eef3f6;--card:#fff;--ink:#12303f;--mut:#5a7280;--line:#d5e0e6;--dus:#0b6e99;
+--int:#a8480f;--ok:#17663f;--okbg:#dff3e7;--hero:#0d3b52}
 @media(prefers-color-scheme:dark){:root{--bg:#0c1a22;--card:#142833;--ink:#e6f0f5;--mut:#9db3bf;
---line:#294250;--ok:#8fe0b0;--okbg:#163d2a;--hero:#10465f}}
+--line:#294250;--dus:#6cc4ea;--int:#f4a26b;--ok:#8fe0b0;--okbg:#163d2a;--hero:#10465f}}
 *{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);
 font:17px/1.5 "Segoe UI",system-ui,sans-serif}
-main{max-width:860px;margin:auto;padding:28px 18px 48px}
+main{max-width:980px;margin:auto;padding:28px 18px 48px}
 .hero{background:var(--hero);color:#fff;border-radius:18px;padding:28px}
 .hero h1{font-size:30px;line-height:1.2;margin:0 0 14px;text-wrap:balance}
 .hero p{margin:0}.hero .pret{font-size:46px;font-weight:700;line-height:1.1;margin:2px 0 6px}
 h2{font-size:21px;margin:32px 0 12px}
-.card{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:8px 20px;
-overflow-x:auto}
-table{border-collapse:collapse;width:100%;min-width:640px;font-size:16px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:20px;
+margin:0 0 14px}.tabel{padding:8px 20px;overflow-x:auto}
+.sus{display:flex;justify-content:space-between;gap:8px 20px;flex-wrap:wrap;align-items:baseline}
+.cand{font-size:20px;font-weight:600}
+.suma{font-size:27px;font-weight:700;color:var(--ok);white-space:nowrap}
+.zbor{display:grid;grid-template-columns:72px 1fr minmax(40px,2fr) 1fr;gap:4px 14px;
+align-items:center;padding:14px 0;border-top:1px solid var(--line)}.sus+.zbor{margin-top:14px}
+.sens{font-weight:700}.dus{color:var(--dus)}.int{color:var(--int)}
+.ora{font-size:25px;font-weight:600;line-height:1.15;font-variant-numeric:tabular-nums}
+.loc{font-size:14px;color:var(--mut)}.linie{text-align:center;font-size:14px}
+.linie i{display:block;border-top:3px solid currentColor;margin-bottom:5px;border-radius:2px}
+.linie span{color:var(--mut)}
+@media(max-width:520px){.zbor{grid-template-columns:auto 1fr auto}.sens{grid-column:1/-1}}
+table{border-collapse:collapse;width:100%;min-width:820px;font-size:16px}
+td small{display:block}
 th,td{text-align:left;padding:10px 16px 10px 0;border-top:1px solid var(--line)}
 thead th{border-top:0;color:var(--mut);font-size:14px;font-weight:600}
 th:last-child,td:last-child{padding-right:0}tbody th{font-weight:600}
@@ -179,54 +335,97 @@ td.pret{font-weight:700;color:var(--ok)}
 """
 
 
-def _row(d: dict[str, Any]) -> str:
-    stops = stops_text(d["stops"])
-    if d["stops"] == 0:
-        stops = f'<span class="direct">{stops}</span>'
-    airport = (
-        f" <small>{escape(d['destination_airport'])}</small>" if d["destination_airport"] else ""
-    )
+def _flight(flight: dict[str, Any], kind: str, label: str, start: str, end: str) -> str:
+    """Draw one direction the way the /weekend page does."""
+    departs, arrives = (datetime.fromisoformat(flight[k]) for k in ("departs", "arrives"))
+    how = "escală la " + ", ".join(flight["via"]) if flight["via"] else "direct"
     return (
-        f'<tr><th scope="row">{escape(d["name"])}{airport}</th>'
-        f"<td>{escape(d['country'] or '–')}</td>"
-        f'<td class="nr pret">{escape(money(d["price"], d["currency"]))}</td>'
-        f"<td>{escape(d['airline_name'] or d['airline'] or '–')}</td>"
-        f'<td>{stops}</td><td class="nr">{duration_text(d["duration_minutes"])}</td></tr>'
+        f'<div class="zbor"><div class="sens {kind}">{label}</div>'
+        f'<div><div class="ora">{departs:%H:%M}</div>'
+        f'<div class="loc">{escape(start)}, {weekday_text(departs)}</div></div>'
+        f'<div class="linie {kind}"><i></i><span>{escape(how)}</span></div>'
+        f'<div><div class="ora">{arrives:%H:%M}</div>'
+        f'<div class="loc">{escape(end)}, {weekday_text(arrives)}</div></div></div>'
+    )
+
+
+def _place(deal: dict[str, Any]) -> str:
+    return ", ".join(x for x in (deal["name"], deal["country"]) if x)
+
+
+def _card(deal: dict[str, Any], day: date, origin: str) -> str:
+    airlines = dict.fromkeys(deal["out"]["airlines"] + deal["back"]["airlines"])
+    return (
+        f'<article class="card"><div class="sus"><div><div class="cand">{escape(_place(deal))}'
+        f'</div><div class="mut">{period_text(day, deal)}, {length_text(deal)}</div></div>'
+        f'<div class="suma">{escape(money(deal["price"], deal["currency"]))}</div></div>'
+        + _flight(deal["out"], "dus", "Dus", origin, deal["name"])
+        + _flight(deal["back"], "int", "Întors", deal["name"], origin)
+        + f'<div class="mut">{escape(", ".join(airlines))}</div></article>'
+    )
+
+
+def _row(deal: dict[str, Any], day: date) -> str:
+    stops = stops_text(deal["stops"])
+    if deal["stops"] == 0:
+        stops = f'<span class="direct">{stops}</span>'
+    airport = deal["destination_airport"]
+    code = f"<small>{escape(airport)}</small>" if airport else ""
+    return (
+        f'<tr><th scope="row">{escape(deal["name"])} {code}</th>'
+        f"<td>{escape(deal['country'] or '–')}</td>"
+        f'<td class="nr pret">{escape(money(deal["price"], deal["currency"]))}</td>'
+        f"<td>{period_text(day, deal)}<small>{length_text(deal)}</small></td>"
+        f"<td>{escape(deal['airline_name'] or deal['airline'] or '–')}</td>"
+        f'<td>{stops}</td><td class="nr">{duration_text(deal["duration_minutes"])}</td></tr>'
     )
 
 
 def page(data: dict[str, Any]) -> str:
     """Render a stored search as one self-contained HTML document."""
-    day = day_text(date.fromisoformat(data["date"]))
+    day = date.fromisoformat(data["date"])
     searched_at = datetime.fromisoformat(data["searched_at"])
     origin = CITIES.get(data["origin"], data["origin"])
-    priced = sorted(
-        (d for d in data["destinations"] if d["price"] is not None), key=lambda d: d["price"]
-    )
+    priced = [d for d in sorted(data["destinations"], key=_deal_order) if d["price"] is not None]
     unpriced = len(data["destinations"]) - len(priced)
+    timed = [d for d in priced if d["out"] and d["back"]]
 
+    body = ""
     if priced:
         best = priced[0]
-        place = ", ".join(x for x in (best["name"], best["country"]) if x)
         hero = (
-            f'<p>Cea mai ieftină destinație</p><p class="pret">'
+            f'<p>Cea mai bună ofertă</p><p class="pret">'
             f"{escape(money(best['price'], best['currency']))}</p>"
-            f"<p>{escape(place)}, {stops_text(best['stops'])}, plecare pe {day}</p>"
+            f"<p>{escape(_place(best))}, {period_text(day, best)}, {length_text(best)}</p>"
         )
-        table = (
-            '<h2>Destinații după preț</h2><div class="card"><table><thead><tr>'
+        if timed:
+            body = "<h2>Cele mai bune oferte, cu ore</h2>"
+            body += "".join(_card(d, day, origin) for d in timed)
+        body += (
+            '<h2>Toate destinațiile, după preț</h2><div class="card tabel"><table><thead><tr>'
             '<th scope="col">Destinație</th><th scope="col">Țară</th>'
-            '<th scope="col" class="nr">Preț</th><th scope="col">Companie</th>'
-            '<th scope="col">Escale</th><th scope="col" class="nr">Durată</th></tr></thead>'
-            f"<tbody>{''.join(_row(d) for d in priced)}</tbody></table></div>"
+            '<th scope="col" class="nr">Preț</th><th scope="col">Când</th>'
+            '<th scope="col">Companie</th><th scope="col">Escale</th>'
+            '<th scope="col" class="nr">Durată zbor</th></tr></thead>'
+            f"<tbody>{''.join(_row(d, day) for d in priced)}</tbody></table></div>"
         )
     else:
-        hero, table = "<p>Google nu a trimis niciun preț pentru această căutare.</p>", ""
+        hero = "<p>Google nu a trimis niciun preț pentru această căutare.</p>"
 
-    notes = [
+    notes = []
+    if data["problem"]:
+        notes.append(f"Căutarea s-a oprit mai devreme. {data['problem']}")
+    if data["skipped_nights"]:
+        lengths = ", ".join(str(n) for n in data["skipped_nights"])
+        notes.append(
+            f"Nu am putut verifica duratele de: {lengths} nopți. Pot exista și alte oferte."
+        )
+    notes += [
         f"Zona căutată: {REGIONS.get(data['region'], data['region'])}, "
         + ("doar zboruri directe." if data["direct"] else "cu sau fără escale."),
-        "Prețul este doar dus, pentru un adult, și se poate schimba până la rezervare.",
+        "Prețul este dus-întors, pentru un adult, și se poate schimba până la rezervare.",
+        "Pentru fiecare destinație apare durata cea mai ieftină dintre cele verificate.",
+        "Orele sunt cele locale din fiecare oraș.",
     ]
     if unpriced:
         notes.append(
@@ -238,11 +437,27 @@ def page(data: dict[str, Any]) -> str:
         'content="width=device-width,initial-scale=1">'
         f"<title>Unde zbori ieftin din {escape(origin)}</title><style>{CSS}</style></head>"
         f'<body><main><header class="hero"><h1>Unde zbori ieftin din {escape(origin)}</h1>'
-        f"{hero}</header>{table}<h2>Bine de știut</h2>"
+        f"{hero}</header>{body}<h2>Bine de știut</h2>"
         f"<ul>{''.join(f'<li>{escape(note)}</li>' for note in notes)}</ul>"
         f'<p class="mut">Căutat pe {day_text(searched_at)}, la {searched_at:%H:%M}.</p>'
         "</main></body></html>"
     )
+
+
+def summary(data: dict[str, Any]) -> str:
+    """List the best deals as plain text for the terminal."""
+    day = date.fromisoformat(data["date"])
+    lines = []
+    for deal in [d for d in data["destinations"] if d["price"] is not None][:WITH_TIMES]:
+        line = f"{_place(deal)}: {money(deal['price'], deal['currency'])}, "
+        line += f"{period_text(day, deal)} ({length_text(deal)})"
+        for label, flight in (("dus", deal["out"]), ("întors", deal["back"])):
+            if flight:
+                line += f", {label} {flight['departs'][11:]} → {flight['arrives'][11:]}"
+        lines.append(line)
+    if data["skipped_nights"]:
+        lines.append(f"Durate neverificate (nopți): {', '.join(map(str, data['skipped_nights']))}")
+    return "\n".join(lines) or "Google nu a trimis niciun preț."
 
 
 def _airport(value: str) -> Airport:
@@ -270,6 +485,16 @@ def _date(value: str) -> date:
     return parsed
 
 
+def _nights(value: str) -> tuple[int, ...]:
+    try:
+        lengths = tuple(dict.fromkeys(int(part) for part in value.split(",")))
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"nopți invalide: {value}, scrie de ex. 2,3") from exc
+    if not all(1 <= length <= 23 for length in lengths):
+        raise argparse.ArgumentTypeError("numărul de nopți trebuie să fie între 1 și 23")
+    return lengths
+
+
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     """Read the command line."""
     parser = argparse.ArgumentParser(description="Caută cele mai ieftine destinații.")
@@ -282,6 +507,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         type=_date,
         default=date.today() + timedelta(days=DAYS_AHEAD),
         help=f"AAAA-LL-ZZ, implicit azi + {DAYS_AHEAD} de zile",
+    )
+    parser.add_argument(
+        "--nights",
+        type=_nights,
+        default=NIGHTS,
+        help=f"duratele încercate, implicit {','.join(map(str, NIGHTS))}",
     )
     parser.add_argument("--direct", action="store_true", help="doar zboruri directe")
     parser.add_argument(
@@ -313,14 +544,22 @@ def main(argv: list[str] | None = None) -> int:
             return 1
     else:
         try:
-            data = search(args.origin, args.region, args.date, direct=args.direct, retry=args.retry)
+            data = search(
+                args.origin,
+                args.region,
+                args.date,
+                nights=args.nights,
+                direct=args.direct,
+                retry=args.retry,
+            )
         except SearchClientError as exc:
             print(f"Oprit. {explain(exc)}", file=sys.stderr)
             return 1
         html = page(data)
         args.json.write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
-        priced = sum(d["price"] is not None for d in data["destinations"])
-        print(f"{len(data['destinations'])} destinații, {priced} cu preț.")
+        print(summary(data))
+        if data["problem"]:
+            print(f"Oprit mai devreme. {data['problem']}", file=sys.stderr)
 
     args.html.write_text(html, encoding="utf-8")
     print(f"PAGINA: {args.html.resolve()}")

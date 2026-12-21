@@ -14,10 +14,19 @@ import pytest
 
 from fli.search import client as client_module
 from fli.search import explore as explore_module
+from fli.search import flights as flights_module
 from fli.search.exceptions import SearchHTTPError, SearchTimeoutError
+from tests.search.test_search_explore import (
+    _body,
+    _dest_chunk,
+    _dest_record,
+    _price_chunk,
+    _price_record,
+)
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 FIXTURE = REPO_ROOT / "tests" / "search" / "fixtures" / "explore_lon_southern_europe.bin"
+FLIGHTS_PAGE = FIXTURE.with_name("search_page_jfk_lhr_nonstop_ds1.html")
 ERROR_13 = ")]}'\n\n" + json.dumps([["wrb.fr", None, None, None, None, [13]]])
 
 
@@ -43,25 +52,33 @@ class _Response:
 
 
 class StubClient:
-    """Answers each request with the next reply, repeating the last one."""
+    """Serves Explore replies to POSTs and flight pages to GETs, repeating the last one."""
 
-    def __init__(self, *replies):
+    def __init__(self, replies, pages):
         """Queue response bodies to serve, or exceptions to raise."""
-        self.replies = list(replies)
-        self.calls: list[dict] = []
+        self.queues = {"post": list(replies), "get": list(pages)}
+        self.posts: list[dict] = []
+        self.gets: list[str] = []
 
-    def post(self, url, **kwargs):
-        reply = self.replies[min(len(self.calls), len(self.replies) - 1)]
-        self.calls.append({"url": url, **kwargs})
+    def _next(self, kind, count):
+        queue = self.queues[kind]
+        reply = queue[min(count, len(queue)) - 1]
         if isinstance(reply, BaseException):
             raise reply
         return _Response(reply)
 
-    def request(self) -> list:
-        """Decode the filters sent with the only request."""
-        (call,) = self.calls
-        wrapped = json.loads(urllib.parse.unquote(call["data"].removeprefix("f.req=")))
-        return json.loads(wrapped[1])[3][13][0]
+    def post(self, url, **kwargs):
+        self.posts.append({"url": url, **kwargs})
+        return self._next("post", len(self.posts))
+
+    def get(self, url, **kwargs):
+        self.gets.append(url)
+        return self._next("get", len(self.gets))
+
+    def requests(self) -> list[list]:
+        """Decode the filters of every Explore request."""
+        bodies = [urllib.parse.unquote(p["data"].removeprefix("f.req=")) for p in self.posts]
+        return [json.loads(json.loads(body)[1])[3] for body in bodies]
 
 
 @pytest.fixture(autouse=True)
@@ -76,23 +93,47 @@ def _offline(monkeypatch):
     monkeypatch.setattr(explore_module, "_sleep", lambda _s: None)
 
 
+@pytest.fixture(autouse=True)
+def pauses(monkeypatch):
+    recorded: list[float] = []
+    monkeypatch.setattr(script.time, "sleep", recorded.append)
+    return recorded
+
+
 @pytest.fixture(scope="module")
 def captured() -> str:
     return FIXTURE.read_text(encoding="utf-8")
 
 
+@pytest.fixture(scope="module")
+def flights_page() -> str:
+    return FLIGHTS_PAGE.read_text(encoding="utf-8")
+
+
 @pytest.fixture
-def run(monkeypatch, tmp_path):
+def run(monkeypatch, tmp_path, flights_page):
     """Return a callable that runs the script against canned replies."""
 
-    def _run(*replies, args=()):
-        client = StubClient(*replies)
-        monkeypatch.setattr(explore_module, "get_client", lambda: client)
+    def _run(*replies, args=(), pages=None):
+        client = StubClient(replies, pages or [flights_page])
+        for module in (explore_module, flights_module):
+            monkeypatch.setattr(module, "get_client", lambda: client)
         files = tmp_path / "explore.json", tmp_path / "explore.html"
         paths = ["--json", str(files[0]), "--html", str(files[1]), "--no-open"]
         return script.main([*args, *paths]), client, *files
 
     return _run
+
+
+def _reply(**prices: float | None) -> str:
+    """Build an Explore reply with one destination per airport code."""
+    records = [_dest_record(f"/m/{code}", code.title(), "Italy") for code in prices]
+    fares = [_price_record(f"/m/{c}", p, airport=c) for c, p in prices.items() if p is not None]
+    return _body(_dest_chunk(records), _price_chunk(fares))
+
+
+def _saved(path: Path) -> dict[str, dict]:
+    return {d["name"]: d for d in json.loads(path.read_text(encoding="utf-8"))["destinations"]}
 
 
 def _destination(**changes) -> dict:
@@ -106,6 +147,10 @@ def _destination(**changes) -> dict:
         "stops": 0,
         "duration_minutes": 125,
         "destination_airport": "FCO",
+        "nights": 3,
+        "return_date": "2027-03-13",
+        "out": None,
+        "back": None,
     }
     return values | changes
 
@@ -117,30 +162,87 @@ def _data(*destinations: dict) -> dict:
         "region": "EUROPE",
         "date": "2027-03-10",
         "direct": False,
+        "skipped_nights": [],
+        "problem": None,
         "destinations": list(destinations),
     }
 
 
-def test_defaults_are_sent_in_a_single_request(run, captured):
+def test_defaults_search_every_trip_length_once(run, captured, pauses):
     code, client, *_ = run(captured)
     assert code == 0
-    assert "curr=EUR" in client.calls[0]["url"]
-    request = client.request()
-    assert request[0] == [[["CLJ", 0]]]
-    assert request[1] == [[[script.ExploreRegion.EUROPE.value, 6]]]
-    assert request[3] == script.MaxStops.ANY.value
-    assert request[6] == str(date.today() + timedelta(days=45))
+    assert all("curr=EUR" in post["url"] for post in client.posts)
+    requests = client.requests()
+    slices = [r[13][0] for r in requests]
+    assert [s[2] for s in slices] == [[4, 23, n, n] for n in script.NIGHTS]
+    for request, part in zip(requests, slices, strict=True):
+        assert request[2] == script.TripType.ROUND_TRIP.value
+        assert part[0] == [[["CLJ", 0]]]
+        assert part[1] == [[[script.ExploreRegion.EUROPE.value, 6]]]
+        assert part[3] == script.MaxStops.ANY.value
+        assert part[6] == str(date.today() + timedelta(days=45))
+    assert len(client.gets) == 2 * script.WITH_TIMES
+    # one pause between Explore searches, one before each flight search
+    assert len(pauses) == len(script.NIGHTS) - 1 + script.WITH_TIMES
+    assert min(pauses) >= 2
 
 
 def test_arguments_override_the_defaults(run, captured):
     day = str(date.today() + timedelta(days=80))
-    args = ["--origin", "otp", "--region", "anywhere", "--date", day, "--direct"]
+    args = ["--origin", "otp", "--region", "anywhere", "--date", day, "--direct", "--nights", "2,6"]
     _, client, *_ = run(captured, args=args)
-    request = client.request()
-    assert request[0] == [[["OTP", 0]]]
-    assert request[1] == [[[script.ExploreRegion.ANYWHERE.value, 6]]]
-    assert request[3] == script.MaxStops.NON_STOP.value
-    assert request[6] == day
+    slices = [r[13][0] for r in client.requests()]
+    assert [s[2] for s in slices] == [[4, 23, 2, 2], [4, 23, 6, 6]]
+    for part in slices:
+        assert part[0] == [[["OTP", 0]]]
+        assert part[1] == [[[script.ExploreRegion.ANYWHERE.value, 6]]]
+        assert part[3] == script.MaxStops.NON_STOP.value
+        assert part[6] == day
+
+
+def test_keeps_the_cheapest_trip_length_of_each_destination(run):
+    replies = [_reply(FCO=50, VIE=30, OSL=None), _reply(FCO=40, VIE=30), _reply(FCO=45, BCN=70)]
+    error = SearchHTTPError("stop before times", status_code=429)
+    _, _, path, _ = run(*replies, args=["--nights", "2,3,7"], pages=[error])
+    saved = _saved(path)
+    assert {n: (d["price"], d["nights"]) for n, d in saved.items()} == {
+        "Vie": (30, 3),  # same price, so the longer stay wins
+        "Fco": (40, 3),
+        "Bcn": (70, 7),
+        "Osl": (None, 2),
+    }
+    assert list(saved) == ["Vie", "Fco", "Bcn", "Osl"]
+    start = date.today() + timedelta(days=45)
+    assert saved["Bcn"]["return_date"] == str(start + timedelta(days=7))
+
+
+def test_times_come_from_the_flight_search(run, capsys):
+    _, client, path, html_path = run(_reply(FCO=50), args=["--nights", "3"])
+    assert len(client.gets) == 2
+    deal = _saved(path)["Fco"]
+    assert deal["price"] != 50  # replaced by the fare the times belong to
+    for flight in (deal["out"], deal["back"]):
+        assert re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d", flight["departs"])
+        assert flight["via"] == []
+        assert flight["airlines"]
+    html = html_path.read_text(encoding="utf-8")
+    assert html.count('<div class="zbor">') == 2
+    assert deal["out"]["departs"][11:] in html
+    assert f"dus {deal['out']['departs'][11:]}" in capsys.readouterr().out
+
+
+def test_throttled_flight_search_stops_and_keeps_the_table(run, capsys):
+    error = SearchHTTPError("too many requests", status_code=429)
+    code, client, path, html_path = run(
+        _reply(FCO=50, VIE=30, BCN=70), args=["--nights", "3"], pages=[error]
+    )
+    assert code == 0
+    assert len(client.gets) == 1
+    assert [d["price"] for d in _saved(path).values()] == [30, 50, 70]
+    assert "HTTP 429" in capsys.readouterr().err
+    html = html_path.read_text(encoding="utf-8")
+    assert "s-a oprit mai devreme" in html
+    assert '<div class="zbor">' not in html
 
 
 @pytest.mark.parametrize(
@@ -150,6 +252,8 @@ def test_arguments_override_the_defaults(run, captured):
         (["--origin", "QQQ"], "aeroport necunoscut"),
         (["--date", "10.03.2027"], "AAAA-LL-ZZ"),
         (["--date", "2020-01-01"], "a trecut"),
+        (["--nights", "două"], "nopți invalide"),
+        (["--nights", "2,30"], "între 1 și 23"),
     ],
 )
 def test_bad_arguments_make_no_request(run, captured, capsys, args, message):
@@ -179,21 +283,25 @@ def test_table_is_sorted_and_readable():
             _destination(name="Tokyo", price=1234.0, stops=2, duration_minutes=1080),
             _destination(name="Fără preț", price=None),
             _destination(name="Viena", price=24.5, stops=1, duration_minutes=45),
-            _destination(country=None, airline_name=None),
+            _destination(country=None, airline_name=None, nights=1, return_date="2027-03-11"),
         )
     )
     body = html.split("<tbody>")[1].split("</tbody>")[0]
     rows = [
-        [re.sub(r"<[^>]+>", "", cell) for cell in re.findall(r"<t[hd][^>]*>(.*?)</t[hd]>", row)]
+        [
+            " ".join(re.sub(r"<[^>]+>", " ", cell).split())
+            for cell in re.findall(r"<t[hd][^>]*>(.*?)</t[hd]>", row)
+        ]
         for row in body.split("</tr>")[:-1]
     ]
+    when = "miercuri 10 mar – sâmbătă 13 mar 4 zile, 3 nopți"
+    short = "miercuri 10 mar – joi 11 mar 2 zile, 1 noapte"
     assert rows == [
-        ["Viena FCO", "Italy", "24,50 €", "Wizz Air", "1 escală", "45 min"],
-        ["Roma FCO", "–", "30 €", "W4", "direct", "2 h 5 min"],
-        ["Tokyo FCO", "Italy", "1.234 €", "Wizz Air", "2 escale", "18 h"],
+        ["Viena FCO", "Italy", "24,50 €", when, "Wizz Air", "1 escală", "45 min"],
+        ["Roma FCO", "–", "30 €", short, "W4", "direct", "2 h 5 min"],
+        ["Tokyo FCO", "Italy", "1.234 €", when, "Wizz Air", "2 escale", "18 h"],
     ]
     assert '<p class="pret">24,50 €</p>' in html
-    assert "plecare pe 10 mar 2027" in html
 
 
 def test_page_without_any_price_says_so():
@@ -208,21 +316,47 @@ def test_names_are_escaped():
     assert "A&amp;B" in html
 
 
-def test_refused_search_stops_after_one_request(run, capsys):
+def test_refused_trip_length_is_skipped_not_retried(run, captured):
+    code, client, path, html_path = run(captured, ERROR_13, captured, args=["--nights", "2,3,4"])
+    assert code == 0
+    assert len(client.posts) == 3
+    assert json.loads(path.read_text(encoding="utf-8"))["skipped_nights"] == [3]
+    assert "duratele de: 3 nopți" in html_path.read_text(encoding="utf-8")
+
+
+def test_repeated_refusals_end_the_run(run, capsys):
     attempts = explore_module.EXPLORE_ATTEMPTS
     code, client, json_path, html_path = run(ERROR_13)
     assert code == 1
-    assert len(client.calls) == 1
+    assert len(client.posts) == script.MAX_REFUSALS
+    assert client.gets == []
     assert not json_path.exists() and not html_path.exists()
     error = capsys.readouterr().err
     assert "eroarea 13" in error and "Traceback" not in error
     assert explore_module.EXPLORE_ATTEMPTS == attempts
 
 
-def test_retry_is_opt_in(run, captured):
-    code, client, *_ = run(ERROR_13, captured, args=["--retry"])
+def test_every_length_refused_is_an_error(run):
+    code, client, *_ = run(ERROR_13, args=["--nights", "2,3"])
+    assert code == 1
+    assert len(client.posts) == 2
+
+
+def test_throttling_midway_keeps_what_was_found(run, captured):
+    error = SearchHTTPError("too many requests", status_code=429)
+    code, client, path, _ = run(captured, error)
     assert code == 0
-    assert len(client.calls) == 2
+    assert len(client.posts) == 2
+    assert client.gets == []
+    data = json.loads(path.read_text(encoding="utf-8"))
+    assert data["skipped_nights"] == list(script.NIGHTS[1:])
+    assert "429" in data["problem"]
+
+
+def test_retry_is_opt_in(run, captured):
+    code, client, *_ = run(ERROR_13, captured, args=["--retry", "--nights", "3"])
+    assert code == 0
+    assert len(client.posts) == 2
 
 
 @pytest.mark.parametrize(
@@ -238,7 +372,8 @@ def test_failed_search_keeps_the_previous_files(run, tmp_path, capsys, reply, me
     (tmp_path / "explore.html").write_text("old html", encoding="utf-8")
     code, client, json_path, html_path = run(reply)
     assert code == 1
-    assert len(client.calls) == 1
+    assert len(client.posts) == 1
+    assert client.gets == []
     assert message in capsys.readouterr().err
     assert json_path.read_text(encoding="utf-8") == "old json"
     assert html_path.read_text(encoding="utf-8") == "old html"
@@ -250,7 +385,7 @@ def test_redraw_rebuilds_the_page_without_a_request(run, captured):
     html_path.unlink()
     code, client, *_ = run(captured, args=["--redraw"])
     assert code == 0
-    assert client.calls == []
+    assert client.posts == client.gets == []
     assert html_path.read_text(encoding="utf-8") == first
 
 
