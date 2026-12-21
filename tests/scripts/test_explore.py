@@ -151,6 +151,7 @@ def _destination(**changes) -> dict:
         "return_date": "2027-03-13",
         "out": None,
         "back": None,
+        "usual": None,
     }
     return values | changes
 
@@ -229,6 +230,57 @@ def test_times_come_from_the_flight_search(run, capsys):
     assert html.count('<div class="zbor">') == 2
     assert deal["out"]["departs"][11:] in html
     assert f"dus {deal['out']['departs'][11:]}" in capsys.readouterr().out
+
+
+def test_rating_uses_the_range_from_the_same_page(run, capsys):
+    fetch = flights_module.fetch_payload
+    _, client, path, html_path = run(_reply(FCO=50), args=["--nights", "3"])
+    assert len(client.gets) == 2  # no request beyond the ones for the times
+    assert _saved(path)["Fco"]["usual"] == {"low": 280, "high": 295}
+    assert "preț obișnuit" in html_path.read_text(encoding="utf-8")
+    assert "Preț obișnuit, de obicei 280 USD – 295 USD" in capsys.readouterr().out
+    assert flights_module.fetch_payload is fetch
+
+
+def _insight(current=100, low=80, high=120) -> list:
+    pairs = [[None, v] for v in (current, 100, 0, low, high)]
+    return [None] * 5 + [[4, *pairs, 1]]
+
+
+@pytest.mark.parametrize(
+    ("payload", "expected"),
+    [
+        (_insight(), {"low": 80, "high": 120}),
+        (_insight(current=60), None),  # rates some other fare, e.g. one way
+        (_insight(low=130), None),
+        (_insight(low=None), None),
+        ([None] * 6, None),
+        ([], None),
+        (None, None),
+    ],
+)
+def test_usual_range_is_dropped_when_in_doubt(payload, expected):
+    assert script.usual_range(payload, 100) == expected
+
+
+@pytest.mark.parametrize(
+    ("price", "label"),
+    [(79, "preț bun"), (80, "preț obișnuit"), (120, "preț obișnuit"), (121, "preț mare")],
+)
+def test_verdict(price, label):
+    deal = _destination(price=price, usual={"low": 80, "high": 120})
+    assert script.verdict(deal)[1] == label
+    html = script.page(_data(deal))
+    assert f">{label}</span>" in html
+    assert f"{label.capitalize()}, de obicei 80 € – 120 €" in html
+
+
+def test_files_from_before_ratings_still_draw():
+    deal = _destination()
+    del deal["usual"]
+    html = script.page(_data(deal))
+    assert 'class="nota' not in html
+    assert "Preț bun" not in html
 
 
 def test_throttled_flight_search_stops_and_keeps_the_table(run, capsys):

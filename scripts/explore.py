@@ -2,7 +2,8 @@
 """Find the cheapest round trips from an airport and draw them as a page.
 
 Asks Google Flights Explore once per trip length, keeps the cheapest length for
-each destination, then looks up the flight times of the best few. Results go to
+each destination, then looks up the flight times of the best few and whether
+Google considers their price low, usual or high for the route. Results go to
 ``explore.json`` and ``explore.html``. Nothing is retried: the run stops asking
 at the first sign of throttling and keeps what it already found.
 
@@ -54,6 +55,7 @@ from fli.search import (
     SearchTimeoutError,
 )
 from fli.search import explore as explore_module
+from fli.search import flights as flights_module
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 CURRENCY = "EUR"
@@ -121,6 +123,7 @@ def _explore(
             "return_date": (day + timedelta(days=nights)).isoformat(),
             "out": None,
             "back": None,
+            "usual": None,
         }
         for d in result.destinations
     }
@@ -141,6 +144,39 @@ def _direction(flight: FlightResult) -> dict[str, Any]:
     }
 
 
+@contextmanager
+def _captured_payloads() -> Iterator[list[Any]]:
+    """Keep the pages a flight search reads; the library exposes only their flights."""
+    payloads: list[Any] = []
+    fetch = flights_module.fetch_payload
+
+    def capture(client: Any, url: str) -> Any:
+        payloads.append(fetch(client, url))
+        return payloads[-1]
+
+    flights_module.fetch_payload = capture
+    try:
+        yield payloads
+    finally:
+        flights_module.fetch_payload = fetch
+
+
+def usual_range(payload: Any, price: float) -> dict[str, float] | None:
+    """Read the usual price range Google sends with a search page.
+
+    Observed at ``[5]`` (2026-12-21) as ``[code, [_, current], [_, middle],
+    [_, difference], [_, low], [_, high], ...]``. Its meaning is inferred, so
+    the range is used only when ``current`` agrees with the price being rated.
+    """
+    try:
+        current, low, high = (float(payload[5][i][1]) for i in (1, 4, 5))
+    except (IndexError, KeyError, TypeError, ValueError):
+        return None
+    if not 0 < low <= high or abs(current - price) > 0.05 * price:
+        return None
+    return {"low": low, "high": high}
+
+
 def _add_times(origin: Airport, day: date, deal: dict[str, Any], *, direct: bool) -> None:
     """Look up the cheapest matching round trip and store its times in ``deal``."""
     segments, trip_type = build_flight_segments(
@@ -156,13 +192,15 @@ def _add_times(origin: Airport, day: date, deal: dict[str, Any], *, direct: bool
         stops=MaxStops.NON_STOP if direct else MaxStops.ANY,
         sort_by=SortBy.CHEAPEST,
     )
-    found = SearchFlights().search(filters, top_n=1, currency=CURRENCY)
+    with _captured_payloads() as payloads:
+        found = SearchFlights().search(filters, top_n=1, currency=CURRENCY)
     if not found:
         return
     out, back = found[0]
     deal["out"], deal["back"] = _direction(out), _direction(back)
     if out.price:  # Google puts the round-trip total on the outbound flight
         deal["price"], deal["currency"] = out.price, out.currency or CURRENCY
+        deal["usual"] = usual_range(payloads[0], out.price)
 
 
 def search(
@@ -282,6 +320,29 @@ def length_text(deal: dict[str, Any]) -> str:
     return f"{nights + 1} zile, {nights} {'noapte' if nights == 1 else 'nopți'}"
 
 
+def verdict(deal: dict[str, Any]) -> tuple[str, str] | None:
+    """Rate a price against the usual range, as a CSS class and a label."""
+    usual = deal.get("usual")  # absent from files saved by older versions
+    if not usual or deal["price"] is None:
+        return None
+    if deal["price"] < usual["low"]:
+        return "bun", "preț bun"
+    if deal["price"] > usual["high"]:
+        return "mare", "preț mare"
+    return "obisnuit", "preț obișnuit"
+
+
+def usual_text(deal: dict[str, Any]) -> str:
+    """Format the usual range as ``de obicei 40 € – 70 €``."""
+    low, high = (money(deal["usual"][k], deal["currency"]) for k in ("low", "high"))
+    return f"de obicei {low} – {high}"
+
+
+def _badge(deal: dict[str, Any]) -> str:
+    rating = verdict(deal)
+    return f'<span class="nota {rating[0]}">{rating[1]}</span>' if rating else ""
+
+
 def stops_text(stops: int | None) -> str:
     """Describe the number of stops in Romanian."""
     if stops is None:
@@ -300,9 +361,9 @@ def duration_text(minutes: int | None) -> str:
 # Same palette, hero and card as the page made by the /weekend command.
 CSS = """
 :root{--bg:#eef3f6;--card:#fff;--ink:#12303f;--mut:#5a7280;--line:#d5e0e6;--dus:#0b6e99;
---int:#a8480f;--ok:#17663f;--okbg:#dff3e7;--hero:#0d3b52}
+--int:#a8480f;--ok:#17663f;--okbg:#dff3e7;--warn:#7a4a00;--warnbg:#fdeecb;--hero:#0d3b52}
 @media(prefers-color-scheme:dark){:root{--bg:#0c1a22;--card:#142833;--ink:#e6f0f5;--mut:#9db3bf;
---line:#294250;--dus:#6cc4ea;--int:#f4a26b;--ok:#8fe0b0;--okbg:#163d2a;--hero:#10465f}}
+--line:#294250;--dus:#6cc4ea;--int:#f4a26b;--ok:#8fe0b0;--okbg:#163d2a;--warn:#ffd58a;--warnbg:#43330f;--hero:#10465f}}
 *{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);
 font:17px/1.5 "Segoe UI",system-ui,sans-serif}
 main{max-width:980px;margin:auto;padding:28px 18px 48px}
@@ -324,7 +385,10 @@ align-items:center;padding:14px 0;border-top:1px solid var(--line)}.sus+.zbor{ma
 .linie span{color:var(--mut)}
 @media(max-width:520px){.zbor{grid-template-columns:auto 1fr auto}.sens{grid-column:1/-1}}
 table{border-collapse:collapse;width:100%;min-width:820px;font-size:16px}
-td small{display:block}
+td small{display:block}.dr{text-align:right}
+.nota{border-radius:9px;padding:2px 9px;font-size:15px;font-weight:600;white-space:nowrap}
+.bun{background:var(--okbg);color:var(--ok)}.mare{background:var(--warnbg);color:var(--warn)}
+.obisnuit{background:var(--bg);color:var(--mut)}td .nota{font-size:13px}
 th,td{text-align:left;padding:10px 16px 10px 0;border-top:1px solid var(--line)}
 thead th{border-top:0;color:var(--mut);font-size:14px;font-weight:600}
 th:last-child,td:last-child{padding-right:0}tbody th{font-weight:600}
@@ -355,10 +419,14 @@ def _place(deal: dict[str, Any]) -> str:
 
 def _card(deal: dict[str, Any], day: date, origin: str) -> str:
     airlines = dict.fromkeys(deal["out"]["airlines"] + deal["back"]["airlines"])
+    rating = ""
+    if verdict(deal):
+        rating = f'<div class="mut">{_badge(deal)} {escape(usual_text(deal))}</div>'
     return (
         f'<article class="card"><div class="sus"><div><div class="cand">{escape(_place(deal))}'
         f'</div><div class="mut">{period_text(day, deal)}, {length_text(deal)}</div></div>'
-        f'<div class="suma">{escape(money(deal["price"], deal["currency"]))}</div></div>'
+        f'<div class="dr"><div class="suma">{escape(money(deal["price"], deal["currency"]))}</div>'
+        f"{rating}</div></div>"
         + _flight(deal["out"], "dus", "Dus", origin, deal["name"])
         + _flight(deal["back"], "int", "Întors", deal["name"], origin)
         + f'<div class="mut">{escape(", ".join(airlines))}</div></article>'
@@ -374,7 +442,8 @@ def _row(deal: dict[str, Any], day: date) -> str:
     return (
         f'<tr><th scope="row">{escape(deal["name"])} {code}</th>'
         f"<td>{escape(deal['country'] or '–')}</td>"
-        f'<td class="nr pret">{escape(money(deal["price"], deal["currency"]))}</td>'
+        f'<td class="nr pret">{escape(money(deal["price"], deal["currency"]))}'
+        f"{f'<br>{_badge(deal)}' if verdict(deal) else ''}</td>"
         f"<td>{period_text(day, deal)}<small>{length_text(deal)}</small></td>"
         f"<td>{escape(deal['airline_name'] or deal['airline'] or '–')}</td>"
         f'<td>{stops}</td><td class="nr">{duration_text(deal["duration_minutes"])}</td></tr>'
@@ -398,6 +467,8 @@ def page(data: dict[str, Any]) -> str:
             f"{escape(money(best['price'], best['currency']))}</p>"
             f"<p>{escape(_place(best))}, {period_text(day, best)}, {length_text(best)}</p>"
         )
+        if verdict(best):
+            hero += f"<p>{verdict(best)[1].capitalize()}, {escape(usual_text(best))}</p>"
         if timed:
             body = "<h2>Cele mai bune oferte, cu ore</h2>"
             body += "".join(_card(d, day, origin) for d in timed)
@@ -427,6 +498,11 @@ def page(data: dict[str, Any]) -> str:
         "Pentru fiecare destinație apare durata cea mai ieftină dintre cele verificate.",
         "Orele sunt cele locale din fiecare oraș.",
     ]
+    if any(verdict(d) for d in priced):
+        notes.append(
+            "„Preț bun” înseamnă sub intervalul obișnuit pe care îl dă Google pentru ruta și "
+            "datele respective. Ofertele fără etichetă nu au putut fi evaluate."
+        )
     if unpriced:
         notes.append(
             f"Destinații fără preț, care nu apar în tabel: {unpriced}. "
@@ -454,6 +530,8 @@ def summary(data: dict[str, Any]) -> str:
         for label, flight in (("dus", deal["out"]), ("întors", deal["back"])):
             if flight:
                 line += f", {label} {flight['departs'][11:]} → {flight['arrives'][11:]}"
+        rating = verdict(deal)
+        line += f". {rating[1].capitalize()}, {usual_text(deal)}" if rating else ""
         lines.append(line)
     if data["skipped_nights"]:
         lines.append(f"Durate neverificate (nopți): {', '.join(map(str, data['skipped_nights']))}")
