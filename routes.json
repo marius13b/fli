@@ -1,0 +1,4 @@
+[
+  {"origin": "CLJ", "destination": "LTN", "from": "2027-02-01", "to": "2027-02-28"},
+  {"origin": "CLJ", "destination": "BCN", "from": "2027-02-01", "to": "2027-02-28"}
+]
