@@ -5,6 +5,9 @@ Each route costs one ``SearchDates`` call, which itself loads one Google page
 per travel date. To stay gentle, dates are priced one at a time, ranges are
 capped, and the run stops at the first sign of trouble instead of retrying.
 
+A route with ``alert_below`` in ``routes.json`` raises an alert when its cheapest
+fare reaches that price; a route without it, when the fare is the lowest so far.
+
 Usage::
 
     uv run python scripts/track.py
@@ -16,7 +19,10 @@ import argparse
 import csv
 import json
 import logging
+import math
+import os
 import random
+import subprocess
 import sys
 import time
 from collections.abc import Iterator
@@ -24,6 +30,8 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import date, datetime
 from pathlib import Path
+
+from report import day, money, route_title
 
 from fli.core.parsers import parse_max_stops, resolve_airport
 from fli.models import Airport, DateSearchFilters, FlightSegment, MaxStops, PassengerInfo
@@ -46,6 +54,20 @@ CURRENCY = "EUR"
 MAX_DAYS = 31
 PAUSE_SECONDS = (5, 10)
 
+# Shows a Windows notification. The text arrives through the environment, so
+# nothing from the prices or routes files is ever parsed as PowerShell or XML.
+TOAST_SCRIPT = """
+$ErrorActionPreference = 'Stop'
+[void][Windows.UI.Notifications.ToastNotificationManager,Windows.UI.Notifications,ContentType=WindowsRuntime]
+$xml = [Windows.UI.Notifications.ToastNotificationManager]::GetTemplateContent('ToastText02')
+$text = $xml.GetElementsByTagName('text')
+[void]$text.Item(0).AppendChild($xml.CreateTextNode($env:FLI_ALERT_TITLE))
+[void]$text.Item(1).AppendChild($xml.CreateTextNode($env:FLI_ALERT_BODY))
+$app = '{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\\WindowsPowerShell\\v1.0\\powershell.exe'
+$toast = New-Object Windows.UI.Notifications.ToastNotification $xml
+[Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier($app).Show($toast)
+"""  # noqa: E501
+
 
 class ConfigError(ValueError):
     """The routes file or the prices file cannot be used as it is."""
@@ -64,11 +86,22 @@ class Route:
     start: date
     end: date
     stops: MaxStops = MaxStops.NON_STOP
+    alert_below: float | None = None
 
     @property
     def name(self) -> str:
         """Route label stored in the CSV, e.g. ``CLJ-LTN``."""
         return f"{self.origin.name}-{self.destination.name}"
+
+
+def _threshold(value: object) -> float | None:
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int | float):
+        raise ValueError(f"alert_below trebuie să fie un număr, nu {value!r}")
+    if not math.isfinite(value) or value <= 0:
+        raise ValueError("alert_below trebuie să fie mai mare decât 0")
+    return float(value)
 
 
 def load_routes(path: Path) -> list[Route]:
@@ -91,6 +124,7 @@ def load_routes(path: Path) -> list[Route]:
                 start=date.fromisoformat(entry["from"]),
                 end=date.fromisoformat(entry["to"]),
                 stops=parse_max_stops(str(entry.get("max_stops", "NON_STOP"))),
+                alert_below=_threshold(entry.get("alert_below")),
             )
         except KeyError as exc:
             raise ConfigError(f"Ruta {number}: lipsește câmpul {exc}.") from exc
@@ -135,6 +169,52 @@ def append_prices(path: Path, route: Route, prices: list[DatePrice], checked_at:
             [stamp, route.name, p.date[0].date().isoformat(), p.price, p.currency or CURRENCY]
             for p in prices
         )
+
+
+def past_lows(path: Path, route: Route) -> list[float]:
+    """Return the cheapest fare of each earlier check of ``route``, oldest first."""
+    lows: dict[datetime, float] = {}
+    with path.open(encoding="utf-8-sig", newline="") as file:
+        for row in csv.DictReader(file):
+            if row["route"] != route.name or row["currency"] != CURRENCY:
+                continue
+            try:
+                checked_at, price = datetime.fromisoformat(row["checked_at"]), float(row["price"])
+            except (TypeError, ValueError):
+                continue  # a row edited by hand must not cost the user an alert
+            lows[checked_at] = min(price, lows.get(checked_at, price))
+    return [lows[checked_at] for checked_at in sorted(lows)]
+
+
+def alert_reason(price: float, history: list[float], threshold: float | None) -> str | None:
+    """Say why ``price`` deserves an alert, or return ``None``.
+
+    A fare that simply stays below the threshold was already announced, so it
+    alerts again only when it drops further or comes back from above.
+    """
+    if threshold is None:
+        if history and price < min(history):
+            return f"cel mai mic preț de până acum, înainte: {money(min(history), CURRENCY)}"
+        return None
+    if price <= threshold and (not history or history[-1] > threshold or price < history[-1]):
+        return f"pragul tău: {money(threshold, CURRENCY)}"
+    return None
+
+
+def notify(title: str, body: str) -> None:
+    """Show a Windows notification; a failure is reported but never fatal."""
+    if sys.platform != "win32":
+        return
+    try:
+        subprocess.run(
+            ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", TOAST_SCRIPT],
+            env={**os.environ, "FLI_ALERT_TITLE": title, "FLI_ALERT_BODY": body},
+            check=True,
+            capture_output=True,
+            timeout=15,
+        )
+    except (OSError, subprocess.SubprocessError):
+        print("Notificarea Windows nu a putut fi afișată.", file=sys.stderr)
 
 
 class _Collector(logging.Handler):
@@ -221,6 +301,7 @@ def check_route(route: Route, csv_path: Path) -> None:
             "Nu se poate deosebi sigur, deci nu trage concluzia că zborurile au dispărut."
         )
 
+    history = past_lows(csv_path, route)
     append_prices(csv_path, route, prices, checked_at)
     total = (route.end - start).days + 1
     cheapest = min(prices, key=lambda p: p.price)
@@ -228,6 +309,12 @@ def check_route(route: Route, csv_path: Path) -> None:
         f"{route.name}: prețuri pentru {len(prices)} din {total} zile, "
         f"minim {cheapest.price:g} {CURRENCY} pe {cheapest.date[0]:%Y-%m-%d}."
     )
+    reason = alert_reason(cheapest.price, history, route.alert_below)
+    if reason:
+        title = f"{route_title(route.name)}: {money(cheapest.price, CURRENCY)}"
+        body = f"Zbor pe {day(cheapest.date[0])} ({reason})"
+        print(f"ALERTĂ: {title}. {body}")
+        notify(title, body)
     if warnings:
         raise TrackingStopped(
             "O parte din zile nu s-au încărcat, posibil throttling. "

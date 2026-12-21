@@ -87,6 +87,35 @@ def test_currencies_never_share_a_chart(tmp_path):
     assert 'class="pret"' not in html
 
 
+def test_threshold_draws_a_line_and_marks_only_routes_below_it(tmp_path):
+    routes = tmp_path / "routes.json"
+    routes.write_text(
+        '[{"origin": "clj", "destination": "LTN", "alert_below": 35},'
+        ' {"origin": "CLJ", "destination": "BCN", "alert_below": 50}]',
+        encoding="utf-8",
+    )
+    html = report.page(report.load_prices(PRICES), report.load_thresholds(routes))
+    london, barcelona = html.split('<article class="card">')[1:]
+    assert "sub prag" in london and "prag 35 €" in london
+    assert "sub prag" not in barcelona and "prag 50 €" in barcelona
+    assert len(_charts(html)) == 2
+
+
+@pytest.mark.parametrize("content", [None, "nope", "{}", "[1]", '[{"origin": "CLJ"}]'])
+def test_report_works_without_thresholds(tmp_path, content):
+    path = tmp_path / "routes.json"
+    if content is not None:
+        path.write_text(content, encoding="utf-8")
+    assert report.load_thresholds(path) == {}
+    assert 'class="prag"' not in report.page(report.load_prices(PRICES), {})
+
+
+def test_threshold_is_not_applied_to_another_currency(tmp_path):
+    path = tmp_path / "prices.csv"
+    path.write_text(HEADER + "2026-01-05T09:00:00,CLJ-LTN,2026-03-02,45,RON\n", encoding="utf-8")
+    assert 'class="prag"' not in report.page(report.load_prices(path), {"CLJ-LTN": 50})
+
+
 def test_csv_text_is_escaped(tmp_path):
     html = _page(tmp_path, HEADER + "2026-01-05T09:00:00,<script>,2026-03-02,45,EUR\n")
     assert "<script>" not in html

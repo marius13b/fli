@@ -24,6 +24,7 @@ EMPTY_PAGE = as_search_page([None, None, [[]], None])
 
 
 def _load_module():
+    sys.path.insert(0, str(REPO_ROOT / "scripts"))  # as when run as a script
     path = REPO_ROOT / "scripts" / "track.py"
     spec = importlib.util.spec_from_file_location("track", path)
     assert spec and spec.loader
@@ -67,13 +68,14 @@ class StubClient:
 
 @pytest.fixture(autouse=True)
 def _offline(monkeypatch):
-    """Make a real request impossible and restore the shared worker cap."""
+    """Make a real request or notification impossible and restore the shared worker cap."""
 
     def refuse(*args, **kwargs):
-        raise AssertionError("test tried to open a real HTTP session")
+        raise AssertionError("test tried to reach the outside world")
 
     monkeypatch.setattr(client_module, "Session", refuse)
     monkeypatch.setattr(_tfs, "_sleep", lambda _s: None)
+    monkeypatch.setattr(track.subprocess, "run", refuse)
     workers = _concurrency._executor_max_workers
     yield
     _concurrency.configure_concurrency(workers)
@@ -84,6 +86,14 @@ def pauses(monkeypatch):
     recorded: list[float] = []
     monkeypatch.setattr(track.time, "sleep", recorded.append)
     return recorded
+
+
+@pytest.fixture
+def alerts(monkeypatch):
+    """Record notifications instead of showing them."""
+    sent: list[tuple[str, str]] = []
+    monkeypatch.setattr(track, "notify", lambda title, body: sent.append((title, body)))
+    return sent
 
 
 @pytest.fixture
@@ -250,6 +260,10 @@ def test_past_dates_are_clamped_and_finished_routes_skipped(run, real_page, paus
         ([{**_routes()[0], "from": "2999-01-01"}], "după"),
         ([{**_routes()[0], "from": "01.02.2027"}], "Ruta 1"),
         (_routes(max_stops="SEVEN"), "Ruta 1"),
+        (_routes(alert_below="50"), "alert_below"),
+        (_routes(alert_below=0), "alert_below"),
+        (_routes(alert_below=True), "alert_below"),
+        (_routes(alert_below=float("nan")), "alert_below"),
     ],
 )
 def test_invalid_routes_make_no_request(run, real_page, capsys, routes, message):
@@ -266,6 +280,90 @@ def test_foreign_csv_is_refused_untouched(run, real_page, tmp_path):
     assert code == 2
     assert client.urls == []
     assert path.read_text(encoding="utf-8") == "a,b\n1,2\n"
+
+
+@pytest.mark.parametrize(
+    ("price", "history", "threshold", "expected"),
+    [
+        (50, [], 50, "pragul tău: 50 €"),  # exactly at the threshold, first check
+        (51, [], 50, None),
+        (45, [60], 50, "pragul tău"),  # crossed it
+        (45, [45], 50, None),  # still there: already announced
+        (47, [45], 50, None),
+        (44, [45], 50, "pragul tău"),  # dropped further
+        (48, [40, 60], 50, "pragul tău"),  # came back from above
+        (45, [60, 80], None, "înainte: 60 €"),  # no threshold: lowest so far
+        (60, [60, 80], None, None),
+        (45, [], None, None),  # nothing to compare with yet
+    ],
+)
+def test_alert_rules(price, history, threshold, expected):
+    reason = track.alert_reason(price, history, threshold)
+    assert (expected in reason) if expected else reason is None
+
+
+def test_alert_names_the_route_price_and_threshold_after_saving(
+    run, real_page, tmp_path, monkeypatch, capsys
+):
+    saved = []
+    monkeypatch.setattr(
+        track, "notify", lambda *text: saved.append((text, len(_rows(tmp_path / "prices.csv"))))
+    )
+    run(real_page, routes=_routes(alert_below=100000)[:1])
+    ((title, body), rows_on_disk) = saved[0]
+    assert len(saved) == 1
+    assert rows_on_disk == 3
+    assert title.startswith("Cluj → Londra: ") and title.endswith("€")
+    assert "pragul tău: 100.000 €" in body
+    assert f"ALERTĂ: {title}. {body}" in capsys.readouterr().out
+
+
+def test_unchanged_price_below_threshold_alerts_once(run, real_page, alerts):
+    routes = _routes(alert_below=100000)[:1]
+    run(real_page, routes=routes)
+    run(real_page, routes=routes)
+    assert len(alerts) == 1
+
+
+def test_history_ignores_other_routes_currencies_and_broken_rows(tmp_path):
+    path = tmp_path / "prices.csv"
+    rows = [
+        "2026-01-02T09:00:00,CLJ-LTN,2026-03-01,70,EUR",
+        "2026-01-01T09:00:00,CLJ-LTN,2026-03-01,90,EUR",
+        "2026-01-01T09:00:00,CLJ-LTN,2026-03-02,80,EUR",
+        "2026-01-01T09:00:00,CLJ-BCN,2026-03-01,10,EUR",
+        "2026-01-01T09:00:00,CLJ-LTN,2026-03-01,10,RON",
+        "ieri,CLJ-LTN,2026-03-01,10,EUR",
+    ]
+    path.write_text("\n".join([",".join(track.FIELDS), *rows]), encoding="utf-8")
+    routes = tmp_path / "routes.json"
+    routes.write_text(json.dumps(_routes()), encoding="utf-8")
+    assert track.past_lows(path, track.load_routes(routes)[0]) == [80, 70]
+
+
+def test_notification_text_is_passed_as_data(monkeypatch):
+    calls = []
+    monkeypatch.setattr(track.sys, "platform", "win32")
+    monkeypatch.setattr(track.subprocess, "run", lambda args, **kw: calls.append((args, kw)))
+    track.notify("Cluj → Londra: 24 €", "'; Remove-Item x")
+    ((args, options),) = calls
+    assert args[-1] == track.TOAST_SCRIPT
+    assert options["env"]["FLI_ALERT_TITLE"] == "Cluj → Londra: 24 €"
+    assert options["env"]["FLI_ALERT_BODY"] == "'; Remove-Item x"
+
+
+def test_failed_notification_does_not_stop_the_run(run, real_page, monkeypatch, capsys):
+    def fail(*args, **kwargs):
+        raise track.subprocess.TimeoutExpired("powershell.exe", 15)
+
+    monkeypatch.setattr(track.sys, "platform", "win32")
+    monkeypatch.setattr(track.subprocess, "run", fail)
+    code, _, path = run(real_page, routes=_routes(alert_below=100000))
+    assert code == 0
+    assert len(_rows(path)) == 5
+    output = capsys.readouterr()
+    assert output.out.count("ALERTĂ") == 2
+    assert "nu a putut fi afișată" in output.err
 
 
 def test_shipped_routes_file_is_valid():
