@@ -6,6 +6,7 @@ import importlib.util
 import json
 import re
 import sys
+import time as clock
 import urllib.parse
 from datetime import date, timedelta
 from pathlib import Path
@@ -169,7 +170,7 @@ def _data(*destinations: dict) -> dict:
     }
 
 
-def test_defaults_search_every_trip_length_once(run, captured, pauses):
+def test_defaults_search_every_trip_length_once(run, captured):
     code, client, *_ = run(captured)
     assert code == 0
     assert all("curr=EUR" in post["url"] for post in client.posts)
@@ -183,9 +184,6 @@ def test_defaults_search_every_trip_length_once(run, captured, pauses):
         assert part[3] == script.MaxStops.ANY.value
         assert part[6] == str(date.today() + timedelta(days=45))
     assert len(client.gets) == 2 * script.WITH_TIMES
-    # one pause between Explore searches, one before each flight search
-    assert len(pauses) == len(script.NIGHTS) - 1 + script.WITH_TIMES
-    assert min(pauses) >= 2
 
 
 def test_arguments_override_the_defaults(run, captured):
@@ -622,3 +620,34 @@ def test_bad_day_count_makes_no_request(run, capsys, value):
     with pytest.raises(SystemExit):
         run("", args=[f"--days={value}"])
     assert "între 1 și 90" in capsys.readouterr().err
+
+
+def test_at_most_four_requests_a_minute():
+    assert 60 / script.REQUEST_INTERVAL <= 4
+
+
+@pytest.mark.parametrize("args", [["--nights", "2,3"], ["--days", "2"]])
+def test_every_request_waits_its_turn(monkeypatch, tmp_path, flights_page, args):
+    """Run the library's real client, with only the network and the interval replaced."""
+    sent: list[float] = []
+
+    class Session:
+        def _send(self, reply):
+            sent.append(clock.monotonic())
+            return _Response(reply)
+
+        def post(self, url, **kwargs):
+            return self._send(_reply(FCO=50))
+
+        def get(self, url, **kwargs):
+            return self._send(flights_page)
+
+    client = client_module.Client()
+    monkeypatch.setattr(client, "_session", Session)
+    for module in (explore_module, flights_module):
+        monkeypatch.setattr(module, "get_client", lambda: client)
+    monkeypatch.setattr(script, "REQUEST_INTERVAL", 0.1)
+    paths = ["--json", str(tmp_path / "a.json"), "--html", str(tmp_path / "a.html"), "--no-open"]
+    assert script.main([*args, *paths]) == 0
+    assert len(sent) >= 4  # two Explore searches, then two pages for the times
+    assert min(b - a for a, b in zip(sent, sent[1:], strict=False)) >= 0.09

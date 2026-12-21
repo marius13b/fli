@@ -25,7 +25,6 @@ from __future__ import annotations
 import argparse
 import calendar
 import json
-import random
 import sys
 import time
 import webbrowser
@@ -62,6 +61,7 @@ from fli.search import (
 )
 from fli.search import explore as explore_module
 from fli.search import flights as flights_module
+from fli.search._concurrency import TokenBucketRateLimiter
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 CURRENCY = "EUR"
@@ -73,8 +73,7 @@ RANGE_NIGHTS = (3,)
 MAX_DAYS = 90
 RANGE_REFUSALS = 6  # with 30 to 90 searches, three in a row is ordinary bad luck
 RANGE_COOLDOWN = 30  # seconds, after every third refusal in a row
-EXPLORE_PAUSE = (2, 4)  # seconds
-FLIGHTS_PAUSE = (5, 10)
+REQUEST_INTERVAL = 15  # seconds between any two requests to Google: at most 4 a minute
 DAYS = ["luni", "marți", "miercuri", "joi", "vineri", "sâmbătă", "duminică"]
 MONTHS = ["ian", "feb", "mar", "apr", "mai", "iun", "iul", "aug", "sep", "oct", "nov", "dec"]
 MONTH_NAMES = [
@@ -113,6 +112,16 @@ SAVED_FIELDS = {
     "duration_minutes",
     "destination_airport",
 }
+
+
+def _limit_requests() -> None:
+    """Space out every request, the library's own retries included.
+
+    The library allows 10 a second. All searches share one client, and its
+    limiter is the only place that sees each request.
+    """
+    client = explore_module.get_client()
+    client._rate_limiter = TokenBucketRateLimiter(calls=1, period=REQUEST_INTERVAL)
 
 
 @contextmanager
@@ -239,7 +248,6 @@ def _look_up_times(
     """Add times to the first few priced deals; return what ended it early, if anything."""
     wanted = [d for d in deals if d["price"] is not None and d["destination_airport"]]
     for deal in wanted[:WITH_TIMES]:
-        time.sleep(random.uniform(*FLIGHTS_PAUSE))
         try:
             _add_times(origin, deal, direct=direct)
         except SearchClientError as exc:
@@ -269,9 +277,8 @@ def search(
     skipped: list[int] = []
     problem: SearchClientError | None = None
     refusals = 0
+    _limit_requests()
     for index, length in enumerate(nights):
-        if index:
-            time.sleep(random.uniform(*EXPLORE_PAUSE))
         try:
             deals = _explore(origin, region, day, length, direct=direct, retry=retry)
         except SearchClientError as exc:
@@ -358,13 +365,11 @@ def search_days(
     pending = sorted(days, key=lambda day: (not is_weekend(day, nights), day))
     problem: SearchClientError | None = None
     last_error: SearchClientError | None = None
-    asked = refusals = 0
+    refusals = 0
+    _limit_requests()
     for _ in range(2):  # refused days get a second chance
         refused: list[date] = []
         for index, day in enumerate(pending):
-            if asked:
-                time.sleep(random.uniform(*EXPLORE_PAUSE))
-            asked += 1
             try:
                 deals = _explore(origin, region, day, nights, direct=direct, retry=False)
             except SearchClientError as exc:
