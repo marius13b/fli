@@ -37,7 +37,7 @@ FIXTURE_DIR = Path(__file__).parent / "fixtures"
 
 
 def _raw_rows(name: str) -> list:
-    body = (FIXTURE_DIR / name).read_text()
+    body = (FIXTURE_DIR / name).read_text(encoding="utf-8")
     inner = json.loads(json.loads(body.lstrip(")]}'"))[0][2])
     return [item for i in (2, 3) if isinstance(inner[i], list) for item in inner[i][0]]
 
@@ -59,7 +59,7 @@ def _synthetic_leg(slots=None, seat_quality=1, legroom="31 in"):
 
 
 def _replay(name: str) -> list:
-    body = (FIXTURE_DIR / name).read_text()
+    body = (FIXTURE_DIR / name).read_text(encoding="utf-8")
     outer = json.loads(body.lstrip(")]}'"))
     inner = json.loads(outer[0][2])
     rows = [item for i in (2, 3) if isinstance(inner[i], list) for item in inner[i][0]]
@@ -419,7 +419,7 @@ class TestCorpusInvariants:
 
     @staticmethod
     def _raw_legs(name: str):
-        body = (FIXTURE_DIR / name).read_text()
+        body = (FIXTURE_DIR / name).read_text(encoding="utf-8")
         inner = json.loads(json.loads(body.lstrip(")]}'"))[0][2])
         rows = [item for i in (2, 3) if isinstance(inner[i], list) for item in inner[i][0]]
         for row in rows:

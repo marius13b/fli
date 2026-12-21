@@ -337,7 +337,7 @@ class TestRoundTripDurationFallback:
                 iter_wrb_chunks(
                     (
                         Path(__file__).parent / "fixtures" / "flight_search_jfk_lax_oneway_usd.bin"
-                    ).read_text()
+                    ).read_text(encoding="utf-8")
                 )
             )
         )

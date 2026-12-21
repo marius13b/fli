@@ -60,7 +60,7 @@ def _replay(name: str) -> list:
     Mirrors the exact path used by :meth:`SearchFlights.search` so the
     snapshot exercises the same decoder code in production.
     """
-    body = (FIXTURE_DIR / name).read_text()
+    body = (FIXTURE_DIR / name).read_text(encoding="utf-8")
     # Same stripping logic as SearchFlights.search:
     outer = json.loads(body.lstrip(")]}'"))
     inner_str = outer[0][2]

@@ -97,7 +97,7 @@ def _page_fixture(name: str = "flight_search_jfk_lax_oneway_usd") -> str:
     The page's ``ds:1`` payload carries the flight rows at the same
     positions the RPC body used, so the captured fixtures stay usable.
     """
-    raw = (FIXTURE_DIR / f"{name}.bin").read_text()
+    raw = (FIXTURE_DIR / f"{name}.bin").read_text(encoding="utf-8")
     return as_search_page(next(iter_wrb_chunks(raw)))
 
 

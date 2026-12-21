@@ -116,7 +116,8 @@ class TestCaBundleFromEnv:
         with pytest.raises(SearchCertificateError) as exc_info:
             _ca_bundle_from_env()
         assert "FLI_CA_BUNDLE" in str(exc_info.value)
-        assert str(missing) in str(exc_info.value)
+        # The message quotes the path with ``repr``, which doubles Windows backslashes.
+        assert repr(str(missing)) in str(exc_info.value)
 
     def test_directory_path_is_not_a_readable_file(self, monkeypatch, tmp_path):
         """A directory passes ``os.access`` but is not a bundle — ``isfile`` must reject it."""
