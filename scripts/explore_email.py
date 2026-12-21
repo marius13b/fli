@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Email the cheapest direct round trips found by ``explore.py``.
 
-Meant to be started by Windows Task Scheduler. When the search fails, the email
+Searches every departure day of the next 90, weekends first, which takes about
+half an hour. Meant to be started by Windows Task Scheduler. When the search fails, the email
 says so, so that silence is never mistaken for "no deals".
 
 Emails go through Resend (https://resend.com). Without a domain of its own, an
@@ -27,7 +28,7 @@ import smtplib
 import sys
 import time
 from ctypes import wintypes
-from datetime import date, datetime, timedelta
+from datetime import date, datetime
 from email.message import EmailMessage
 from html import escape
 from pathlib import Path
@@ -46,9 +47,12 @@ from fli.search import (
 CREDENTIAL = "fli-resend"
 SENDER = "Zboruri din Cluj <onboarding@resend.dev>"  # Resend's shared test sender
 CURRENCY = "RON"
+DAYS = 90
+NIGHTS = 3
 SEARCH_ATTEMPTS = 3
 SEARCH_PAUSE = 20 * 60  # seconds
 SMTP_TIMEOUT = 60
+TOP = explore.WITH_TIMES  # deals listed for a search of a single day
 COLORS = {"bun": "#17663f", "mare": "#7a4a00", "obisnuit": "#5a7280"}
 
 
@@ -102,6 +106,12 @@ def read_credential(target: str = CREDENTIAL) -> tuple[str, str]:
     return address, key
 
 
+def _stay_awake() -> None:
+    """Keep Windows from going to sleep until this process ends; the screen may turn off."""
+    continuous, system_required = 0x80000000, 0x00000001
+    ctypes.windll.kernel32.SetThreadExecutionState(continuous | system_required)
+
+
 def _worth_waiting(exc: SearchClientError) -> bool:
     """Tell passing failures (error 13, no network yet) from lasting ones."""
     if isinstance(exc, SearchRejectedError):
@@ -119,10 +129,12 @@ def find_deals() -> dict[str, Any]:
     explore.CURRENCY = CURRENCY
     for attempt in range(1, SEARCH_ATTEMPTS + 1):
         try:
-            return explore.search(
+            return explore.search_days(
                 Airport.CLJ,
                 ExploreRegion.EUROPE,
-                date.today() + timedelta(days=explore.DAYS_AHEAD),
+                explore.next_days(DAYS),
+                NIGHTS,
+                period={"days": DAYS},
                 direct=True,
             )
         except SearchClientError as exc:
@@ -185,13 +197,26 @@ def _message(subject: str, text: str, rows: str, notes: list[str]) -> EmailMessa
 def deals_message(data: dict[str, Any]) -> EmailMessage:
     """Turn a search in the ``explore.json`` shape into an email."""
     day = date.fromisoformat(data["date"])
-    deals = [d for d in data["destinations"] if d["price"] is not None][: explore.WITH_TIMES]
+    groups = explore._groups(data)
+    many = explore._many_days(data)
     notes = []
     if data["problem"]:
         notes.append(f"Căutarea s-a oprit mai devreme. {data['problem']}")
     if data["skipped_nights"]:
         lengths = ", ".join(map(str, data["skipped_nights"]))
         notes.append(f"Durate neverificate: {lengths} nopți. Pot exista și alte oferte.")
+    if explore.skipped_days_text(data):
+        notes.append(
+            f"Zile de plecare neverificate: {explore.skipped_days_text(data)}. "
+            "Pot exista și oferte mai bune."
+        )
+    if many:
+        notes.append(
+            "Pentru fiecare destinație apar cea mai ieftină plecare de weekend și cea mai "
+            "ieftină din restul zilelor. De weekend înseamnă că ești plecat sâmbătă noaptea."
+        )
+    if data.get("days"):
+        notes.append(f"Am căutat plecări în următoarele {data['days']} de zile.")
     notes += [
         "Zboruri directe din Cluj spre Europa."
         if data["direct"]
@@ -199,16 +224,26 @@ def deals_message(data: dict[str, Any]) -> EmailMessage:
         "Prețul este dus-întors, pentru un adult, și se poate schimba până la rezervare. "
         "Orele sunt cele locale.",
     ]
-    if not deals:
+    if not groups:
         text = "Google nu a trimis niciun preț. Asta nu înseamnă că nu există zboruri."
         return _message("Zboruri din Cluj: fără prețuri azi", text, _text_row(text), notes)
-    best = deals[0]
+    best = groups[0][1][0]
     subject = (
         f"Zboruri din Cluj: {best['name']} la {explore.money(best['price'], best['currency'])}"
     )
-    rows = "".join(_deal_html(deal, day) for deal in deals)
-    priced_only = data | {"skipped_nights": []}  # the notes already name them
+    rows = ""
+    for title, deals in groups:
+        rows += _heading_row(title) if many else ""
+        rows += "".join(_deal_html(deal, day) for deal in (deals if many else deals[:TOP]))
+    priced_only = data | {"skipped_nights": [], "skipped_days": []}  # the notes name them
     return _message(subject, explore.summary(priced_only), rows, notes)
+
+
+def _heading_row(title: str) -> str:
+    return (
+        '<tr><td colspan="2" style="padding:20px 0 10px;font-size:18px">'
+        f"<b>{escape(title)}</b></td></tr>"
+    )
 
 
 def _text_row(text: str) -> str:
@@ -246,6 +281,8 @@ def main(argv: list[str] | None = None) -> int:
             print(f"Eroare: {exc}", file=sys.stderr)
             return 1
 
+    if not args.data:
+        _stay_awake()
     failed = False
     try:
         data = json.loads(args.data.read_text(encoding="utf-8")) if args.data else find_deals()

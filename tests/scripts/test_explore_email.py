@@ -69,6 +69,29 @@ def test_deals_message_without_times_or_prices():
     assert "fără prețuri" in empty["Subject"]
 
 
+def _range_data(**changes):
+    milano = _data()["destinations"][0] | {"name": "Milano", "date": "2027-02-04"}
+    other = {"date": "2027-02-09", "return_date": "2027-02-12", "out": None, "back": None}
+    cheap = [milano | other | {"name": f"Oraș {n}", "price": 100 + n} for n in range(7)]
+    return _data(days=90, skipped_days=[], destinations=[*cheap, milano]) | changes
+
+
+def test_range_lists_every_deal_weekends_first():
+    message = script.deals_message(_range_data())
+    assert message["Subject"] == "Zboruri din Cluj: Milano la 190 lei"  # not the cheaper Tuesday
+    html = _bodies(message)[1]
+    assert html.index("Oferte de weekend") < html.index("Milano, Italia")
+    assert html.index("Milano, Italia") < html.index("Oferte în alte zile") < html.index("Oraș 0")
+    assert "Oraș 6" in html and "următoarele 90 de zile" in html
+    assert "marți 9 feb – vineri 12 feb" in html
+
+
+def test_range_names_the_days_not_searched():
+    message = script.deals_message(_range_data(skipped_days=["2027-02-10", "2027-03-02"]))
+    for body in _bodies(message):
+        assert body.count("neverificate: 10 februarie; 2 martie.") == 1
+
+
 def test_partial_search_is_named():
     message = script.deals_message(_data(problem="Oprit de Google.", skipped_nights=[5, 7]))
     for body in _bodies(message):
@@ -81,13 +104,14 @@ def test_passing_failure_is_retried_in_ron(monkeypatch):
 
     def search(*args, **kwargs):
         assert script.explore.CURRENCY == "RON" and kwargs["direct"] is True
+        assert len(args[2]) == 90 and args[3] == 3 and kwargs["period"] == {"days": 90}
         reply = replies.pop(0)
         if isinstance(reply, Exception):
             raise reply
         return reply
 
     monkeypatch.setattr(script.explore, "CURRENCY", "EUR")
-    monkeypatch.setattr(script.explore, "search", search)
+    monkeypatch.setattr(script.explore, "search_days", search)
     monkeypatch.setattr(script.time, "sleep", waits.append)
     assert script.find_deals() == _data()
     assert waits == [script.SEARCH_PAUSE]
@@ -104,7 +128,7 @@ def test_failure_is_emailed_without_retry(monkeypatch, outbox, error):
         raise error
 
     monkeypatch.setattr(script.explore, "CURRENCY", "EUR")
-    monkeypatch.setattr(script.explore, "search", search)
+    monkeypatch.setattr(script.explore, "search_days", search)
     assert script.main([]) == 1
     assert len(calls) == 1 and len(outbox) == 1
     assert "nu a reușit" in outbox[0]["Subject"]
